@@ -14,6 +14,10 @@ gcn_back
 *.bbl
 *.synctex.gz
 
+# Dataset
+dataset/
+
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
