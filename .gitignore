@@ -16,7 +16,8 @@ gcn_back
 
 # Dataset
 dataset/
-
+processed/
+reports/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -108,6 +109,9 @@ ENV/
 # Rope project settings
 .ropeproject
 
+
+# Embedded files
+embeddings/
 *.pickle
 *.pkl
 

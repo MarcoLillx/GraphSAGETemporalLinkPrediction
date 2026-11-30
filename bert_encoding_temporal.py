@@ -1,221 +1,409 @@
-"""DistilBERT per il dataset reale incrementale (adattato da bert_encoding.py).
+#!/usr/bin/env python3
+"""DistilBERT embeddings for real, cumulative GraphSAGE temporal snapshots.
 
-Eseguire dalla radice del progetto oppure specificare --dataset-dir.
-Non usa né modifica i dati sintetici o i CSV originali.
+Compatible with the project layout:
+GraphSAGETemporalLinkPrediction/
+    bert_encoding_temporal.py
+    dataset/{2016-2021,2022,2023,2024,Jan-Jul 25,Jul 25}/
+        posts_current_snapshot.csv
+        posts_incremental.csv
+    embeddings/   (automatically created)
+
+NO synthetic data, NO generated/reassigned post IDs, NO edits to CSVs.
+
+Embedding approach follows the professor's bert_encoding.py:
+  distilbert-base-cased, last_hidden_state mean pooled -> 768-dimensional
+  post features, mean across each user's available posts -> user features.
+
+Differences: batched GPU processing, attention-mask-aware token averaging,
+chunked atomic checkpoints, strict source/model identity checks on resume,
+per-snapshot cumulative aggregation and a reproducibility manifest.
 """
+
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 import pickle
-from pathlib import Path
 import sys
+import tempfile
+from pathlib import Path
+from typing import Any
 
+import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parent
 SNAPSHOTS = ("2016-2021", "2022", "2023", "2024", "Jan-Jul 25", "Jul 25")
 MODEL_NAME = "distilbert-base-cased"
-DIM = 768
+EMBEDDING_DIM = 768
 MAX_LENGTH = 512
-COLUMNS = ["id", "account_id", "content", "timestamp"]
-COMPARE = ["account_id", "content", "timestamp"]
+POOLING = "last_hidden_state_attention_mask_mean"
+SCRIPT_VERSION = 2
+REQUIRED_COLUMNS = ("id", "content", "account_id", "timestamp")
+ROOT = Path(__file__).resolve().parent
+
+
+def atomic_pickle(path: Path, data: Any) -> None:
+    """Write in the destination directory and replace only after a full flush."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, tmp = tempfile.mkstemp(prefix=".tmp_", suffix=".pkl", dir=path.parent)
+    try:
+        with os.fdopen(handle, "wb") as f:
+            pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def atomic_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, tmp = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=path.parent)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def read_posts(path: Path) -> pd.DataFrame:
-    """Legge gli ID senza conversioni floating point e preserva il testo."""
     if not path.is_file():
-        raise ValueError(f"File mancante: {path}")
-    df = pd.read_csv(path, usecols=COLUMNS, dtype="string", keep_default_na=False)
+        raise FileNotFoundError(f"File mancante: {path}")
+    # str prevents 18-digit post IDs from being silently converted to floats.
+    df = pd.read_csv(path, dtype="string", usecols=list(REQUIRED_COLUMNS), low_memory=False)
+    if df.empty:
+        raise ValueError(f"CSV vuoto: {path}")
+    for col in REQUIRED_COLUMNS:
+        if df[col].isna().any():
+            raise ValueError(f"{path}: valori mancanti in {col!r}")
+        if df[col].str.strip().eq("").any():
+            raise ValueError(f"{path}: valori vuoti in {col!r}")
     for col in ("id", "account_id"):
-        # I CSV reali hanno ID numerici canonici. Non correggerli silenziosamente.
-        valid = df[col].str.fullmatch(r"0|[1-9][0-9]*", na=False)
-        if not valid.all():
-            raise ValueError(f"{path}: {(~valid).sum()} ID non validi in {col}")
-    if df["id"].duplicated().any():
-        raise ValueError(f"{path}: ID post duplicati")
-    if df["content"].str.strip().eq("").any():
-        raise ValueError(f"{path}: contenuti vuoti; correggere prima di generare le feature")
-    # pandas >= 2.0: gestisce timestamp ISO anche con precisioni frazionarie diverse.
-    df["timestamp"] = pd.to_datetime(df["timestamp"], format="mixed", utc=True, errors="raise")
-    if df["timestamp"].isna().any():
-        raise ValueError(f"{path}: timestamp mancanti")
-    return df.set_index("id")
+        if not df[col].str.fullmatch(r"[0-9]+").all():
+            raise ValueError(f"{path}: {col!r} contiene ID non numerici")
+        # Original professor's dict uses int keys. Canonical decimal text guards
+        # against collision between, for example, '01' and '1'.
+        if df[col].str.startswith("0").any():
+            raise ValueError(f"{path}: {col!r} contiene ID con zeri iniziali; verificare prima")
+    if not df["id"].is_unique:
+        raise ValueError(f"{path}: ID dei post duplicati")
+    try:
+        pd.to_datetime(df["timestamp"], utc=True, errors="raise", format="mixed")
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"{path}: timestamp non validi") from exc
+    return df
 
 
-def assert_same_posts(reference: pd.DataFrame, subset: pd.DataFrame, label: str) -> None:
-    missing = subset.index.difference(reference.index)
-    if len(missing):
-        raise ValueError(f"{label}: {len(missing)} ID non presenti nel cumulativo; esempio {missing[0]}")
-    equal = reference.loc[subset.index, COMPARE].eq(subset[COMPARE]).all(axis=1)
-    if not equal.all():
-        raise ValueError(f"{label}: contenuto, autore o timestamp discordante per {(~equal).sum()} post; esempio {equal.index[~equal][0]}")
+def data_fingerprint(df: pd.DataFrame) -> str:
+    """SHA256 of the four fields that actually determine each embedding/owner.
 
-
-def load_snapshots(dataset_dir: Path, names: tuple[str, ...]):
-    """Controlla l'incrementalità e conserva soltanto le associazioni post/utente per snapshot."""
-    previous = None
-    memberships = {}
-    stats = []
-    for name in names:
-        folder = dataset_dir / name
-        inc = read_posts(folder / "posts_incremental.csv")
-        current = read_posts(folder / "posts_current_snapshot.csv")
-        if inc.empty:
-            raise ValueError(f"{name}: snapshot cumulativo vuoto")
-        assert_same_posts(inc, current, f"{name}: current vs incremental")
-        if previous is None:
-            expected = inc.index
-        else:
-            assert_same_posts(inc, previous, f"{name}: preservazione dello storico")
-            expected = inc.index.difference(previous.index)
-            if not current.empty and current["timestamp"].min() < previous["timestamp"].max():
-                raise ValueError(f"{name}: i timestamp dei nuovi post precedono la fine dello snapshot precedente")
-        missing = expected.difference(current.index)
-        extra = current.index.difference(expected)
-        if len(missing) or len(extra):
-            raise ValueError(f"{name}: current non coincide con i nuovi post del cumulativo (mancanti={len(missing)}, extra={len(extra)})")
-        memberships[name] = inc["account_id"].copy()
-        info = {"snapshot": name, "posts_current": len(current), "posts_incremental": len(inc),
-                "users_incremental": int(inc["account_id"].nunique()),
-                "timestamp_min": inc["timestamp"].min().isoformat(),
-                "timestamp_max": inc["timestamp"].max().isoformat(),
-                "dataset_sha256": dataset_fingerprint(inc)}
-        stats.append(info)
-        print(f"[OK] {name}: {len(current):,} nuovi post, {len(inc):,} cumulativi, {info['users_incremental']:,} utenti", flush=True)
-        previous = inc
-    return previous, memberships, stats
-
-
-def dataset_fingerprint(posts: pd.DataFrame) -> str:
-    """Impronta dei dati effettivamente usati, indipendente dall'ordine delle righe."""
+    CSV order is deliberately retained: changing order also changes shard order.
+    Metadata such as reactions or Unnamed: 0 is intentionally ignored.
+    """
     digest = hashlib.sha256()
-    ordered = posts.sort_index()
-    for pid, row in zip(ordered.index, ordered.itertuples(index=False)):
-        record = [pid, row.account_id, row.content, row.timestamp.isoformat()]
-        digest.update(json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n")
+    for start in range(0, len(df), 3000):
+        payload = df.iloc[start:start+3000][list(REQUIRED_COLUMNS)].to_csv(
+            index=False, header=False, lineterminator="\n"
+        )
+        digest.update(payload.encode("utf-8"))
     return digest.hexdigest()
 
 
-def main(posts: pd.DataFrame, batch_size: int, device_name: str, revision: str | None = None):
-    """Una sola inferenza per post; restituisce {int(post_id): CPU Tensor(768)}."""
-    import torch
-    import transformers
-    from transformers import DistilBertTokenizer, DistilBertModel
-    from tqdm import tqdm
-
-    device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if device_name == "auto" else device_name)
-    if device.type == "cuda" and not torch.cuda.is_available():
-        raise ValueError("CUDA richiesta ma non disponibile")
-    kwargs = {"revision": revision} if revision else {}
-    tokenizer = DistilBertTokenizer.from_pretrained(MODEL_NAME, **kwargs)
-    model = DistilBertModel.from_pretrained(MODEL_NAME, **kwargs).to(device)
-    model.eval()
-    if model.config.dim != DIM:
-        raise ValueError(f"Dimensione inattesa del modello: {model.config.dim}")
-    post_ids = [int(pid) for pid in posts.index]
-    content = posts["content"].tolist()
-    result = {}
-    print(f"DistilBERT su {device}; batch_size={batch_size}", flush=True)
-    with torch.inference_mode():
-        for start in tqdm(range(0, len(post_ids), batch_size), desc="Embedding post"):
-            encoded = tokenizer(content[start:start + batch_size], return_tensors="pt",
-                                padding=True, truncation=True, max_length=MAX_LENGTH)
-            encoded = {key: val.to(device) for key, val in encoded.items()}
-            hidden = model(**encoded).last_hidden_state
-            # Stessa media del professore: include i token speciali, esclude solo il padding.
-            mask = encoded["attention_mask"].unsqueeze(-1).to(hidden.dtype)
-            pooled = ((hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)).to(device="cpu", dtype=torch.float32)
-            if pooled.shape != (len(post_ids[start:start + batch_size]), DIM) or not torch.isfinite(pooled).all().item():
-                raise ValueError(f"Embedding non validi nel batch che inizia alla riga {start}")
-            for pid, vector in zip(post_ids[start:start + batch_size], pooled):
-                result[pid] = vector.clone()  # storage indipendente per ogni tensore
-    if set(result) != set(post_ids):
-        raise ValueError("Copertura del dizionario post non esatta")
-    return result, {"model": MODEL_NAME, "revision_requested": revision,
-                    "revision_resolved": getattr(model.config, "_commit_hash", None),
-                    "dimension": DIM, "max_length": MAX_LENGTH, "pooling": "mean_without_padding",
-                    "normalized": False, "device": str(device), "batch_size": batch_size,
-                    "torch_version": str(torch.__version__), "transformers_version": transformers.__version__,
-                    "pandas_version": pd.__version__}
+def ensure_same(existing: pd.DataFrame, observed: pd.DataFrame, title: str) -> None:
+    """Check that all existing IDs carry identical author/text/timestamp."""
+    old = existing.set_index("id")
+    new = observed.set_index("id")
+    missing = old.index.difference(new.index)
+    if len(missing):
+        raise ValueError(f"{title}: {len(missing)} ID già esistenti sono scomparsi")
+    common = new.loc[old.index, ["account_id", "content", "timestamp"]]
+    changed = (common != old[["account_id", "content", "timestamp"]]).any(axis=1)
+    if changed.any():
+        examples = list(changed[changed].index[:3])
+        raise ValueError(f"{title}: post esistenti modificati; ID di esempio: {examples}")
 
 
-def aggregate_embeddings(embs_dict, membership: pd.Series):
-    """Media dei soli post cumulativi dello snapshot: {int(user_id): Tensor(768)}."""
-    import torch
-    from tqdm import tqdm
+def collect_snapshots(dataset_root: Path, through: str) -> tuple[list[dict], pd.DataFrame, list[pd.DataFrame]]:
+    selected = SNAPSHOTS[:SNAPSHOTS.index(through) + 1]
+    metadata: list[dict] = []
+    additions: list[pd.DataFrame] = []
+    previous: pd.DataFrame | None = None
 
-    grouped = membership.groupby(membership, sort=False)
-    result = {}
-    for user_id, user_posts in tqdm(grouped, total=membership.nunique(), desc="Embedding utenti"):
-        # Non usare mai tutti i post del dizionario: solo gli ID nello snapshot corrente.
-        vectors = [embs_dict[int(pid)] for pid in user_posts.index]
-        vector = torch.stack(vectors).mean(dim=0)
-        if vector.shape != (DIM,) or not torch.isfinite(vector).all().item():
-            raise ValueError(f"Feature non valida per utente {user_id}")
-        result[int(user_id)] = vector
-    if set(result) != {int(uid) for uid in membership.unique()}:
-        raise ValueError("Copertura del dizionario utenti non esatta")
+    for name in selected:
+        folder = dataset_root / name
+        current = read_posts(folder / "posts_current_snapshot.csv")
+        incremental = read_posts(folder / "posts_incremental.csv")
+        if previous is None:
+            if set(current["id"]) != set(incremental["id"]):
+                raise ValueError(f"{name}: nel primo snapshot i due CSV devono avere gli stessi post")
+            ensure_same(current, incremental, f"{name}, CSV iniziali")
+        else:
+            ensure_same(previous, incremental, f"{name}, cumulativo")
+            previous_ids = set(previous["id"])
+            added = incremental.loc[~incremental["id"].isin(previous_ids)]
+            if set(added["id"]) != set(current["id"]):
+                raise ValueError(f"{name}: current_snapshot diverso dai nuovi post del cumulativo")
+            ensure_same(current, added, f"{name}, nuovi post")
+
+        metadata.append({
+            "name": name,
+            "current_rows": len(current),
+            "incremental_rows": len(incremental),
+            "users": int(incremental["account_id"].nunique()),
+            "current_sha256": data_fingerprint(current),
+            "incremental_sha256": data_fingerprint(incremental),
+        })
+        additions.append(current)
+        previous = incremental
+        print(f"[OK] {name}: {len(current):,} nuovi post, "
+              f"{len(incremental):,} cumulativi, "
+              f"{incremental['account_id'].nunique():,} utenti")
+
+    assert previous is not None
+    unique_new_posts = pd.concat(additions, ignore_index=True)
+    if not unique_new_posts["id"].is_unique:
+        raise ValueError("Post duplicati tra snapshot: controllare i CSV")
+    if len(unique_new_posts) != len(previous):
+        raise ValueError("Il conteggio dei post nuovi non coincide con il cumulativo finale")
+    print(f"Totale post da codificare una sola volta: {len(unique_new_posts):,}")
+    return metadata, unique_new_posts, additions
+
+
+def check_metadata(path: Path, sources: list[dict], save_every: int, model_name: str,
+                   max_length: int) -> dict:
+    target = {
+        "script_version": SCRIPT_VERSION,
+        "model": model_name,
+        "embedding_dim": EMBEDDING_DIM,
+        "max_length": max_length,
+        "pooling": POOLING,
+        "checkpoint_every": save_every,
+    }
+    if path.exists():
+        with path.open("r", encoding="utf-8") as f:
+            old = json.load(f)
+        for k, v in target.items():
+            if old.get(k) != v:
+                raise ValueError(
+                    f"Checkpoint incompatibili: {k} differisce "
+                    f"({old.get(k)!r} != {v!r}). Usa un'altra --output-dir."
+                )
+        old_sources = old.get("snapshots", [])
+        if len(old_sources) > len(sources) or old_sources != sources[:len(old_sources)]:
+            raise ValueError(
+                "I CSV già associati ai checkpoint sono cambiati, oppure "
+                "--through è stato ridotto. Non riutilizzare i checkpoint: "
+                "usa una nuova --output-dir, senza mescolare dataset diversi."
+            )
+    else:
+        output_dir = path.parent.parent
+        if (output_dir / "post_embeddings.pkl").exists() or (output_dir / "manifest.json").exists():
+            raise ValueError(
+                "Output preesistente senza metadati dei checkpoint: "
+                "scegli una nuova --output-dir per evitare mismatch."
+            )
+    result = {**target, "snapshots": sources}
+    atomic_json(path, result)
     return result
 
 
-def save_pickle(data, path: Path) -> None:
-    temp = path.with_suffix(path.suffix + ".tmp")
-    with temp.open("wb") as f:
-        pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
-    temp.replace(path)
+def find_completed(checkpoint_dir: Path, expected_ids: list[int]) -> int:
+    files = sorted(checkpoint_dir.glob("part_*.pkl"))
+    position = 0
+    for file in files:
+        try:
+            with file.open("rb") as f:
+                obj = pickle.load(f)
+            ids = obj["ids"]
+            vectors = obj["vectors"]
+            start = obj["start"]
+        except (OSError, EOFError, KeyError, pickle.UnpicklingError) as exc:
+            raise ValueError(f"Checkpoint non valido: {file}") from exc
+        if not isinstance(start, int) or start != position:
+            raise ValueError(f"Checkpoint con intervallo non contiguo: {file}")
+        if not isinstance(ids, list) or not ids or ids != expected_ids[start:start+len(ids)]:
+            raise ValueError(f"Checkpoint con ID diversi dal dataset: {file}")
+        if not isinstance(vectors, np.ndarray) or vectors.shape != (len(ids), EMBEDDING_DIM) \
+                or vectors.dtype != np.float32 or not np.isfinite(vectors).all():
+            raise ValueError(f"Embedding incompleti o non validi in {file}")
+        position += len(ids)
+    return position
 
 
-def run(args):
-    names = SNAPSHOTS[:SNAPSHOTS.index(args.through) + 1]
-    posts, memberships, stats = load_snapshots(args.dataset_dir.resolve(), names)
-    print(f"Totale post da codificare una sola volta: {len(posts):,}", flush=True)
+def load_encoder(model_name: str, device: str):
+    try:
+        import torch
+        from transformers import DistilBertModel, DistilBertTokenizer
+    except ImportError as exc:
+        raise RuntimeError("Installa: python -m pip install torch transformers") from exc
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA non disponibile in PyTorch: verifica l'ambiente attivo")
+    print(f"Caricamento {model_name} su {device} (float32, eval mode)")
+    tokenizer = DistilBertTokenizer.from_pretrained(model_name)
+    model = DistilBertModel.from_pretrained(model_name)
+    if model.config.dim != EMBEDDING_DIM:
+        raise ValueError(f"Dimensione modello inattesa: {model.config.dim}")
+    model = model.to(device).eval()
+    return tokenizer, model, device
+
+
+def encode_chunk(texts: list[str], tokenizer, model, device: str,
+                 batch_size: int, max_length: int) -> np.ndarray:
+    import torch
+    vectors = []
+    with torch.inference_mode():
+        for i in range(0, len(texts), batch_size):
+            sub = texts[i:i+batch_size]
+            tok = tokenizer(sub, padding=True, truncation=True,
+                            max_length=max_length, return_tensors="pt")
+            tok = {k: v.to(device) for k, v in tok.items()}
+            output = model(**tok).last_hidden_state
+            # Padding tokens must not contribute to the mean.
+            mask = tok["attention_mask"].unsqueeze(-1).to(output.dtype)
+            pooled = (output * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1)
+            vectors.append(pooled.cpu().numpy().astype(np.float32, copy=False))
+    return np.concatenate(vectors, axis=0)
+
+
+def write_post_embeddings(checkpoint_dir: Path, target: Path,
+                          expected_ids: list[int]) -> dict[int, Any]:
+    import torch
+    result: dict[int, Any] = {}
+    count = 0
+    for file in sorted(checkpoint_dir.glob("part_*.pkl")):
+        with file.open("rb") as f:
+            part = pickle.load(f)
+        if part["start"] != count or part["ids"] != expected_ids[count:count+len(part["ids"])]:
+            raise ValueError(f"Checkpoint non coerente durante l'assemblaggio: {file}")
+        for post_id, vec in zip(part["ids"], part["vectors"]):
+            # Store CPU torch tensors, compatible with the professor's output.
+            result[post_id] = torch.from_numpy(vec.copy())
+        count += len(part["ids"])
+    if count != len(expected_ids):
+        raise ValueError(f"Embedding mancanti: {count} di {len(expected_ids)}")
+    atomic_pickle(target, result)
+    print(f"[SALVATO] {target} ({len(result):,} embedding post)")
+    return result
+
+
+def write_user_features(additions: list[pd.DataFrame], post_embs: dict,
+                        output_dir: Path) -> list[dict]:
+    import torch
+    sums: dict[int, np.ndarray] = {}
+    counts: dict[int, int] = {}
+    report = []
+    for name, current in zip(SNAPSHOTS, additions):
+        # Each post contributes once, in its own snapshot. No future texts.
+        for row in current.itertuples(index=False):
+            uid = int(row.account_id)
+            post_id = int(row.id)
+            vec = post_embs[post_id].numpy()
+            if uid not in sums:
+                sums[uid] = np.zeros(EMBEDDING_DIM, dtype=np.float64)
+                counts[uid] = 0
+            sums[uid] += vec
+            counts[uid] += 1
+
+        user_embs = {
+            uid: torch.from_numpy((total / counts[uid]).astype(np.float32))
+            for uid, total in sums.items()
+        }
+        safe_name = name.replace(" ", "_")
+        path = output_dir / f"user_features_{safe_name}.pkl"
+        atomic_pickle(path, user_embs)
+        print(f"[SALVATO] {path} ({len(user_embs):,} utenti)")
+        report.append({"snapshot": name, "users": len(user_embs), "file": path.name})
+    return report
+
+
+def run(args: argparse.Namespace) -> None:
+    if args.batch_size < 1 or args.save_every < 1:
+        raise ValueError("--batch-size e --save-every devono essere maggiori di zero")
+    if not 1 <= args.max_length <= 512:
+        raise ValueError("--max-length deve essere compreso tra 1 e 512 per DistilBERT")
+
+    sources, post_df, additions = collect_snapshots(args.dataset_root, args.through)
     if args.validate_only:
         print("Validazione completata; nessun embedding o file generato.")
         return
-    output = args.output_dir.resolve()
-    # Evita di mescolare output di dataset/versioni diverse, anche dopo run interrotte.
-    if output.exists() and (not output.is_dir() or any(output.iterdir())):
-        raise ValueError(f"Cartella output non vuota: {output}. Scegli una nuova --output-dir (o archivia i risultati precedenti).")
-    post_embeddings, model_info = main(posts, args.batch_size, args.device, args.revision)
-    output.mkdir(parents=True, exist_ok=True)
-    save_pickle(post_embeddings, output / "post_embeddings.pkl")
-    for info in stats:
-        name = info["snapshot"]
-        print(f"Aggregazione {name}", flush=True)
-        user_features = aggregate_embeddings(post_embeddings, memberships[name])
-        filename = f"user_features_{name.replace(' ', '_')}.pkl"
-        save_pickle(user_features, output / filename)
-        info["user_features_file"] = filename
-        info["users_encoded"] = len(user_features)
-        del user_features
-    manifest = {"dataset_dir": str(args.dataset_dir.resolve()), "through": args.through,
-                "post_count": len(post_embeddings), "post_embeddings_file": "post_embeddings.pkl",
-                "dataset_sha256": stats[-1]["dataset_sha256"], "encoder": model_info, "snapshots": stats}
-    # Il manifest viene scritto per ultimo: indica che tutti gli output sono stati completati.
-    (output / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"Completato. Output: {output}")
+
+    output_dir: Path = args.output_dir
+    checkpoint_dir = output_dir / "checkpoints"
+    metadata_file = checkpoint_dir / "metadata.json"
+    metadata = check_metadata(metadata_file, sources, args.save_every,
+                              args.model_name, args.max_length)
+    expected_ids = [int(x) for x in post_df["id"]]
+    done = find_completed(checkpoint_dir, expected_ids)
+    print(f"Ripresa: {done:,} / {len(expected_ids):,} post già codificati")
+
+    if done < len(expected_ids):
+        tokenizer, model, device = load_encoder(args.model_name, args.device)
+        try:
+            from tqdm.auto import tqdm
+        except ImportError:
+            tqdm = None
+        iterator = range(done, len(expected_ids), args.save_every)
+        if tqdm is not None:
+            iterator = tqdm(iterator, desc="Checkpoint", unit="blocco")
+        for start in iterator:
+            end = min(start + args.save_every, len(expected_ids))
+            texts = post_df["content"].iloc[start:end].astype(str).tolist()
+            arr = encode_chunk(texts, tokenizer, model, device,
+                               args.batch_size, args.max_length)
+            if arr.shape != (end-start, EMBEDDING_DIM) or not np.isfinite(arr).all():
+                raise ValueError(f"Embedding non validi nel blocco {start}:{end}")
+            part = {"start": start, "ids": expected_ids[start:end], "vectors": arr}
+            path = checkpoint_dir / f"part_{start:09d}_{end:09d}.pkl"
+            atomic_pickle(path, part)
+            print(f"[CHECKPOINT] {end:,} / {len(expected_ids):,}")
+        del model
+    else:
+        print("Tutti i checkpoint sono già presenti: inferenza DistilBERT non necessaria")
+
+    if find_completed(checkpoint_dir, expected_ids) != len(expected_ids):
+        raise ValueError("Checkpoint incompleti: impossibile generare gli output finali")
+    post_target = output_dir / "post_embeddings.pkl"
+    post_embs = write_post_embeddings(checkpoint_dir, post_target, expected_ids)
+    report = write_user_features(additions, post_embs, output_dir)
+    atomic_json(output_dir / "manifest.json", {
+        **metadata,
+        "post_count": len(post_embs),
+        "post_embeddings": post_target.name,
+        "user_features": report,
+        "checkpoint_directory": "checkpoints",
+        "note": "Modello DistilBERT congelato; nessun dato sintetico incluso.",
+    })
+    print("\n[COMPLETATO] Tutti i dizionari generati correttamente.")
+    print("I checkpoint vengono mantenuti per consentire eventuali riprese future.")
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset-dir", type=Path, default=ROOT / "dataset")
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Embedding temporali DistilBERT con checkpoint ripristinabili")
+    parser.add_argument("--dataset-root", type=Path, default=ROOT / "dataset")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "embeddings")
-    parser.add_argument("--through", choices=SNAPSHOTS, default=SNAPSHOTS[-1], help="Ultimo snapshot da includere (partendo dal primo).")
-    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--through", choices=SNAPSHOTS, default=SNAPSHOTS[-1])
+    parser.add_argument("--validate-only", action="store_true", help="Non produce file e non carica il modello")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
-    parser.add_argument("--revision", default=None, help="Revision del modello Hugging Face, opzionale per riproducibilità.")
-    parser.add_argument("--validate-only", action="store_true", help="Controlla i CSV senza caricare DistilBERT o scrivere output.")
-    args = parser.parse_args()
-    if args.batch_size < 1:
-        parser.error("--batch-size deve essere positivo")
-    return args
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--save-every", type=int, default=1024, help="Post per checkpoint atomico")
+    parser.add_argument("--model-name", default=MODEL_NAME)
+    parser.add_argument("--max-length", type=int, default=MAX_LENGTH)
+    return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
     try:
         run(parse_args())
-    except (ValueError, KeyError, OSError) as exc:
-        print(f"ERRORE: {exc}", file=sys.stderr)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"\n[ERRORE] {exc}", file=sys.stderr)
         sys.exit(1)
