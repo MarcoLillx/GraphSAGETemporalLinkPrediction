@@ -1,501 +1,333 @@
-from collections import namedtuple
+"""GraphSAGE mean encoder + directed MLP link predictor in PyTorch.
 
-import tensorflow as tf
-import math
+Two layer mean aggregation, following Hamilton, Ying & Leskovec (2017),
+Inductive Representation Learning on Large Graphs, Algorithm 1.
 
-import graphsage.layers as layers
-import graphsage.metrics as metrics
+This is a documented PyTorch ADAPTATION, not the legacy TF1 implementation:
+* direction='inout' separately aggregates incoming and outgoing neighbors;
+* 'undirected' uses the unique union of neighbors, closer to original GraphSAGE;
+* full-neighbor sparse aggregation for now (no stochastic sampler yet);
+* ordered-pair MLP decoder for directed link prediction;
+* no node-ID embeddings: inductive behavior comes from text and neighbors.
 
-from .prediction import BipartiteEdgePredLayer
-from .aggregators import MeanAggregator, MaxPoolingAggregator, MeanPoolingAggregator, SeqAggregator, GCNAggregator
+Self test (NO new test script, NO training):
+    python -m graphsage.models --self-test
 
-flags = tf.app.flags
-FLAGS = flags.FLAGS
+Real converted data check (random weights, NO training):
+    python -m graphsage.models --device cuda
+    python -m graphsage.models --device cpu --snapshot 2016-2021
+"""
 
-# DISCLAIMER:
-# Boilerplate parts of this code file were originally forked from
-# https://github.com/tkipf/gcn
-# which itself was very inspired by the keras package
+from __future__ import annotations
 
-class Model(object):
-    def __init__(self, **kwargs):
-        allowed_kwargs = {'name', 'logging', 'model_size'}
-        for kwarg in kwargs.keys():
-            assert kwarg in allowed_kwargs, 'Invalid keyword argument: ' + kwarg
-        name = kwargs.get('name')
-        if not name:
-            name = self.__class__.__name__.lower()
-        self.name = name
+import argparse
+import json
+from dataclasses import dataclass
+from pathlib import Path
 
-        logging = kwargs.get('logging', False)
-        self.logging = logging
+import numpy as np
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
 
-        self.vars = {}
-        self.placeholders = {}
+from .aggregators import Direction, MeanAggregator, build_mean_neighborhoods, MeanNeighborhoods
+from .prediction import DirectedMLPDecoder
 
-        self.layers = []
-        self.activations = []
-
-        self.inputs = None
-        self.outputs = None
-
-        self.loss = 0
-        self.accuracy = 0
-        self.optimizer = None
-        self.opt_op = None
-
-    def _build(self):
-        raise NotImplementedError
-
-    def build(self):
-        """ Wrapper for _build() """
-        with tf.variable_scope(self.name):
-            self._build()
-
-        # Build sequential layer model
-        self.activations.append(self.inputs)
-        for layer in self.layers:
-            hidden = layer(self.activations[-1])
-            self.activations.append(hidden)
-        self.outputs = self.activations[-1]
-
-        # Store model variables for easy access
-        variables = tf.get_collection(tf.GraphKeys.GLOBAL_VARIABLES, scope=self.name)
-        self.vars = {var.name: var for var in variables}
-
-        # Build metrics
-        self._loss()
-        self._accuracy()
-
-        self.opt_op = self.optimizer.minimize(self.loss)
-
-    def predict(self):
-        pass
-
-    def _loss(self):
-        raise NotImplementedError
-
-    def _accuracy(self):
-        raise NotImplementedError
-
-    def save(self, sess=None):
-        if not sess:
-            raise AttributeError("TensorFlow session not provided.")
-        saver = tf.train.Saver(self.vars)
-        save_path = saver.save(sess, "tmp/%s.ckpt" % self.name)
-        print("Model saved in file: %s" % save_path)
-
-    def load(self, sess=None):
-        if not sess:
-            raise AttributeError("TensorFlow session not provided.")
-        saver = tf.train.Saver(self.vars)
-        save_path = "tmp/%s.ckpt" % self.name
-        saver.restore(sess, save_path)
-        print("Model restored from file: %s" % save_path)
+# project_root/graphsage/models.py: project_root is parents[1].
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
-class MLP(Model):
-    """ A standard multi-layer perceptron """
-    def __init__(self, placeholders, dims, categorical=True, **kwargs):
-        super(MLP, self).__init__(**kwargs)
+class GraphSAGEMeanEncoder(nn.Module):
+    """Two GraphSAGE mean layers, using exactly the observed graph."""
 
-        self.dims = dims
-        self.input_dim = dims[0]
-        self.output_dim = dims[-1]
-        self.placeholders = placeholders
-        self.categorical = categorical
+    def __init__(
+        self,
+        input_dim: int = 768,
+        hidden_dim: int = 128,
+        output_dim: int = 128,
+        *,
+        direction: Direction = "inout",
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.direction = direction
+        self.output_dim = output_dim
+        self.layer1 = MeanAggregator(
+            input_dim, hidden_dim, direction=direction, dropout=dropout
+        )
+        self.layer2 = MeanAggregator(
+            hidden_dim, output_dim, direction=direction, dropout=dropout
+        )
 
-        self.inputs = placeholders['features']
-        self.labels = placeholders['labels']
+    def forward(self, x: Tensor, neighborhoods: MeanNeighborhoods) -> Tensor:
+        h1 = self.layer1(x, neighborhoods)
+        return self.layer2(h1, neighborhoods)
 
-        self.optimizer = tf.train.AdamOptimizer(learning_rate=FLAGS.learning_rate)
 
-        self.build()
+class DirectedGraphSAGELinkPredictor(nn.Module):
+    """Encoder + decoder. Training/negative sampling will be added later."""
 
-    def _loss(self):
-        # Weight decay loss
-        for var in self.layers[0].vars.values():
-            self.loss += FLAGS.weight_decay * tf.nn.l2_loss(var)
+    def __init__(
+        self,
+        input_dim: int = 768,
+        hidden_dim: int = 128,
+        embedding_dim: int = 128,
+        decoder_hidden_dim: int = 128,
+        *,
+        direction: Direction = "inout",
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.encoder = GraphSAGEMeanEncoder(
+            input_dim, hidden_dim, embedding_dim,
+            direction=direction, dropout=dropout,
+        )
+        self.decoder = DirectedMLPDecoder(embedding_dim, decoder_hidden_dim, dropout)
 
-        # Cross entropy error
-        if self.categorical:
-            self.loss += metrics.masked_softmax_cross_entropy(self.outputs, self.placeholders['labels'],
-                    self.placeholders['labels_mask'])
-        # L2
-        else:
-            diff = self.labels - self.outputs
-            self.loss += tf.reduce_sum(tf.sqrt(tf.reduce_sum(diff * diff, axis=1)))
+    def encode(self, x: Tensor, neighborhoods: MeanNeighborhoods) -> Tensor:
+        return self.encoder(x, neighborhoods)
 
-    def _accuracy(self):
-        if self.categorical:
-            self.accuracy = metrics.masked_accuracy(self.outputs, self.placeholders['labels'],
-                    self.placeholders['labels_mask'])
+    def score_logits(self, z: Tensor, pairs: Tensor) -> Tensor:
+        return self.decoder(z, pairs)
 
-    def _build(self):
-        self.layers.append(layers.Dense(input_dim=self.input_dim,
-                                 output_dim=self.dims[1],
-                                 act=tf.nn.relu,
-                                 dropout=self.placeholders['dropout'],
-                                 sparse_inputs=False,
-                                 logging=self.logging))
+    def forward(self, x: Tensor, neighborhoods: MeanNeighborhoods, pairs: Tensor) -> Tensor:
+        return self.score_logits(self.encode(x, neighborhoods), pairs)
 
-        self.layers.append(layers.Dense(input_dim=self.dims[1],
-                                 output_dim=self.output_dim,
-                                 act=lambda x: x,
-                                 dropout=self.placeholders['dropout'],
-                                 logging=self.logging))
 
-    def predict(self):
-        return tf.nn.softmax(self.outputs)
+@dataclass
+class GraphBundle:
+    """Minimal loader output for the converter's graph/inference bundles."""
 
-class GeneralizedModel(Model):
+    node_ids: list[str]
+    id_map: dict[str, int]
+    x: Tensor  # CPU float32 [N,768]
+    edge_index: Tensor  # CPU int64 [2,E] where src -> dst
+    new_node_mask: Tensor  # CPU bool, nodes with `test=true`
+    folder: Path
+    prefix: str
+
+    @property
+    def num_nodes(self) -> int:
+        return len(self.node_ids)
+
+    @property
+    def num_edges(self) -> int:
+        return self.edge_index.shape[1]
+
+
+def load_bundle(folder: str | Path, *, prefix: str = "inference") -> GraphBundle:
+    """Read our already-verified GraphSAGE conversion. No data are altered.
+
+    `graph-id_map.json` maps ORIGINAL IDs as decimal strings to tensor rows.
+    Do not cast original user IDs through floating point (they may be large).
+    The `class_map` is a legacy placeholder, NOT a link prediction target.
     """
-    Base class for models that aren't constructed from traditional, sequential layers.
-    Subclasses must set self.outputs in _build method
+    folder = Path(folder)
+    if prefix not in ("graph", "inference"):
+        raise ValueError("prefix deve essere 'graph' o 'inference'")
+    with (folder / f"{prefix}-id_map.json").open("r", encoding="utf-8") as handle:
+        id_map = json.load(handle)
+    if not isinstance(id_map, dict) or not all(isinstance(k, str) and type(v) is int for k, v in id_map.items()):
+        raise ValueError("id_map.json: atteso dizionario ID string -> indice int")
+    n = len(id_map)
+    if n < 1 or set(id_map.values()) != set(range(n)):
+        raise ValueError("id_map.json: indici non consecutivi/duplicati")
+    node_ids = [""] * n
+    for uid, index in id_map.items():
+        node_ids[index] = uid
 
-    (Removes the layers idiom from build method of the Model class)
-    """
+    with (folder / f"{prefix}-G.json").open("r", encoding="utf-8") as handle:
+        graph = json.load(handle)
+    if graph.get("directed") is not True or graph.get("multigraph") is not False:
+        raise ValueError("G.json deve rappresentare un DiGraph semplice")
+    nodes = graph.get("nodes")
+    links = graph.get("links")
+    if not isinstance(nodes, list) or not isinstance(links, list) or len(nodes) != n:
+        raise ValueError("G.json: elenchi nodi/archi non validi")
+    node_flags = {}
+    for node in nodes:
+        if not isinstance(node, dict) or not isinstance(node.get("id"), str):
+            raise ValueError("G.json: ID nodo non valido")
+        uid = node["id"]
+        if uid in node_flags:
+            raise ValueError("G.json: ID nodo duplicato")
+        node_flags[uid] = bool(node.get("test", False))
+    if set(node_flags) != set(id_map):
+        raise ValueError("G.json e id_map.json hanno nodi differenti")
 
-    def __init__(self, **kwargs):
-        super(GeneralizedModel, self).__init__(**kwargs)
-        
+    edges = []
+    seen = set()
+    for link in links:
+        if not isinstance(link, dict):
+            raise ValueError("G.json: arco malformato")
+        source, target = link.get("source"), link.get("target")
+        if source not in id_map or target not in id_map:
+            raise ValueError("G.json: arco con estremi sconosciuti")
+        edge = (id_map[source], id_map[target])
+        if edge[0] == edge[1] or edge in seen:
+            raise ValueError("G.json: self-loop o arco duplicato")
+        seen.add(edge)
+        edges.append(edge)
+    del seen
 
-    def build(self):
-        """ Wrapper for _build() """
-        with tf.variable_scope(self.name):
-            self._build()
+    features = np.load(folder / f"{prefix}-feats.npy", allow_pickle=False)
+    if features.ndim != 2 or features.shape != (n, 768) or features.dtype != np.float32:
+        raise ValueError(f"feats.npy: shape/dtype inattesi: {features.shape}, {features.dtype}")
+    if not np.isfinite(features).all():
+        raise ValueError("feats.npy contiene NaN/Inf")
+    # Copy to writable CPU memory: safe for subsequent .to('cuda').
+    x = torch.from_numpy(np.array(features, copy=True))
+    edge_index = (torch.tensor(edges, dtype=torch.long).t().contiguous()
+                  if edges else torch.empty((2, 0), dtype=torch.long))
+    new_mask = torch.tensor([node_flags[uid] for uid in node_ids], dtype=torch.bool)
+    if prefix == "inference" and edges:
+        # In a proper inference bundle, new users have NO observed edges yet.
+        if bool((new_mask[edge_index[0]] | new_mask[edge_index[1]]).any().item()):
+            raise ValueError("Leakage: arco con utente nuovo presente nel grafo di inferenza")
+    return GraphBundle(node_ids, id_map, x, edge_index, new_mask, folder, prefix)
 
-        # Store model variables for easy access
-        variables = tf.get_collection(tf.GraphKeys.GLOBAL_VARIABLES, scope=self.name)
-        self.vars = {var.name: var for var in variables}
 
-        # Build metrics
-        self._loss()
-        self._accuracy()
-
-        self.opt_op = self.optimizer.minimize(self.loss)
-
-# SAGEInfo is a namedtuple that specifies the parameters 
-# of the recursive GraphSAGE layers
-SAGEInfo = namedtuple("SAGEInfo",
-    ['layer_name', # name of the layer (to get feature embedding etc.)
-     'neigh_sampler', # callable neigh_sampler constructor
-     'num_samples',
-     'output_dim' # the output (i.e., hidden) dimension
+def _test_small_graph() -> None:
+    """Deterministic checks: neighbors, isolates, directions, decoder gradients."""
+    torch.manual_seed(19)
+    x = torch.tensor([
+        [2., 0., 0., 1.], [1., 1., 0., 0.], [0., 4., 0., 2.],
+        [2., 2., 1., 1.], [3., 3., 3., 3.],
     ])
+    # 0->1, 2->1, 1->3, 3->0; node 4 isolated.
+    edge_index = torch.tensor([[0, 2, 1, 3], [1, 1, 3, 0]], dtype=torch.long)
+    inout = build_mean_neighborhoods(edge_index, 5, direction="inout")
+    incoming, outgoing = inout.aggregate(x)
+    assert torch.allclose(incoming[1], (x[0] + x[2]) / 2)
+    assert torch.allclose(outgoing[1], x[3])
+    assert torch.allclose(incoming[4], torch.zeros(4))
+    assert torch.allclose(outgoing[4], torch.zeros(4))
+    assert torch.allclose(incoming[0], x[3])
+    undirected = build_mean_neighborhoods(edge_index, 5, direction="undirected")
+    (any_direction,) = undirected.aggregate(x)
+    assert torch.allclose(any_direction[1], (x[0] + x[2] + x[3]) / 3)
+    # Check that reciprocal arcs are not counted twice as a single neighbor.
+    reciprocal = torch.tensor([[0, 1], [1, 0]], dtype=torch.long)
+    union = build_mean_neighborhoods(reciprocal, 3, direction="undirected")
+    assert torch.allclose(union.aggregate(x[:3])[0][0], x[1])
 
-class SampleAndAggregate(GeneralizedModel):
-    """
-    Base implementation of unsupervised GraphSAGE
-    """
-
-    def __init__(self, placeholders, features, adj, degrees,
-            layer_infos, concat=True, aggregator_type="mean", 
-            model_size="small", identity_dim=0,
-            **kwargs):
-        '''
-        Args:
-            - placeholders: Stanford TensorFlow placeholder object.
-            - features: Numpy array with node features. 
-                        NOTE: Pass a None object to train in featureless mode (identity features for nodes)!
-            - adj: Numpy array with adjacency lists (padded with random re-samples)
-            - degrees: Numpy array with node degrees. 
-            - layer_infos: List of SAGEInfo namedtuples that describe the parameters of all 
-                   the recursive layers. See SAGEInfo definition above.
-            - concat: whether to concatenate during recursive iterations
-            - aggregator_type: how to aggregate neighbor information
-            - model_size: one of "small" and "big"
-            - identity_dim: Set to positive int to use identity features (slow and cannot generalize, but better accuracy)
-        '''
-        super(SampleAndAggregate, self).__init__(**kwargs)
-        if aggregator_type == "mean":
-            self.aggregator_cls = MeanAggregator
-        elif aggregator_type == "seq":
-            self.aggregator_cls = SeqAggregator
-        elif aggregator_type == "maxpool":
-            self.aggregator_cls = MaxPoolingAggregator
-        elif aggregator_type == "meanpool":
-            self.aggregator_cls = MeanPoolingAggregator
-        elif aggregator_type == "gcn":
-            self.aggregator_cls = GCNAggregator
-        else:
-            raise Exception("Unknown aggregator: ", self.aggregator_cls)
-
-        # get info from placeholders...
-        self.inputs1 = placeholders["batch1"]
-        self.inputs2 = placeholders["batch2"]
-        self.model_size = model_size
-        self.adj_info = adj
-        if identity_dim > 0:
-           self.embeds = tf.get_variable("node_embeddings", [adj.get_shape().as_list()[0], identity_dim])
-        else:
-           self.embeds = None
-        if features is None: 
-            if identity_dim == 0:
-                raise Exception("Must have a positive value for identity feature dimension if no input features given.")
-            self.features = self.embeds
-        else:
-            self.features = tf.Variable(tf.constant(features, dtype=tf.float32), trainable=False)
-            if not self.embeds is None:
-                self.features = tf.concat([self.embeds, self.features], axis=1)
-        self.degrees = degrees
-        self.concat = concat
-
-        self.dims = [(0 if features is None else features.shape[1]) + identity_dim]
-        self.dims.extend([layer_infos[i].output_dim for i in range(len(layer_infos))])
-        self.batch_size = placeholders["batch_size"]
-        self.placeholders = placeholders
-        self.layer_infos = layer_infos
-
-        self.optimizer = tf.train.AdamOptimizer(learning_rate=FLAGS.learning_rate)
-
-        self.build()
-
-    def sample(self, inputs, layer_infos, batch_size=None):
-        """ Sample neighbors to be the supportive fields for multi-layer convolutions.
-
-        Args:
-            inputs: batch inputs
-            batch_size: the number of inputs (different for batch inputs and negative samples).
-        """
-        
-        if batch_size is None:
-            batch_size = self.batch_size
-        samples = [inputs]
-        # size of convolution support at each layer per node
-        support_size = 1
-        support_sizes = [support_size]
-        for k in range(len(layer_infos)):
-            t = len(layer_infos) - k - 1
-            support_size *= layer_infos[t].num_samples
-            sampler = layer_infos[t].neigh_sampler
-            node = sampler((samples[k], layer_infos[t].num_samples))
-            samples.append(tf.reshape(node, [support_size * batch_size,]))
-            support_sizes.append(support_size)
-        return samples, support_sizes
+    predictor = DirectedGraphSAGELinkPredictor(
+        input_dim=4, hidden_dim=8, embedding_dim=6,
+        decoder_hidden_dim=10, direction="inout", dropout=0.0,
+    )
+    pairs = torch.tensor([[0, 1], [1, 0], [4, 1], [3, 2]], dtype=torch.long)
+    logits = predictor(x, inout, pairs)
+    assert logits.shape == (4,) and bool(torch.isfinite(logits).all())
+    loss = F.binary_cross_entropy_with_logits(logits, torch.tensor([1., 0., 0., 1.]))
+    loss.backward()
+    assert predictor.encoder.layer1.linear.weight.grad is not None
+    assert predictor.encoder.layer2.linear.weight.grad is not None
+    assert predictor.decoder.mlp[0].weight.grad is not None
+    assert torch.isfinite(predictor.decoder.mlp[0].weight.grad).all()
+    # Incoming/outgoing operators cannot be swapped unnoticed.
+    inverted = build_mean_neighborhoods(edge_index.flip(0), 5, direction="inout")
+    assert not torch.allclose(inout.aggregate(x)[0], inverted.aggregate(x)[0])
+    print("[OK] Self-test: medie entranti/uscenti, isolati, reciproci, decoder, gradienti")
 
 
-    def aggregate(self, samples, input_features, dims, num_samples, support_sizes, batch_size=None,
-            aggregators=None, name=None, concat=False, model_size="small"):
-        """ At each layer, aggregate hidden representations of neighbors to compute the hidden representations 
-            at next layer.
-        Args:
-            samples: a list of samples of variable hops away for convolving at each layer of the
-                network. Length is the number of layers + 1. Each is a vector of node indices.
-            input_features: the input features for each sample of various hops away.
-            dims: a list of dimensions of the hidden representations from the input layer to the
-                final layer. Length is the number of layers + 1.
-            num_samples: list of number of samples for each layer.
-            support_sizes: the number of nodes to gather information from for each layer.
-            batch_size: the number of inputs (different for batch inputs and negative samples).
-        Returns:
-            The hidden representation at the final layer for all nodes in batch
-        """
-
-        if batch_size is None:
-            batch_size = self.batch_size
-
-        # length: number of layers + 1
-        hidden = [tf.nn.embedding_lookup(input_features, node_samples) for node_samples in samples]
-        new_agg = aggregators is None
-        if new_agg:
-            aggregators = []
-        for layer in range(len(num_samples)):
-            if new_agg:
-                dim_mult = 2 if concat and (layer != 0) else 1
-                # aggregator at current layer
-                if layer == len(num_samples) - 1:
-                    aggregator = self.aggregator_cls(dim_mult*dims[layer], dims[layer+1], act=lambda x : x,
-                            dropout=self.placeholders['dropout'], 
-                            name=name, concat=concat, model_size=model_size)
-                else:
-                    aggregator = self.aggregator_cls(dim_mult*dims[layer], dims[layer+1],
-                            dropout=self.placeholders['dropout'], 
-                            name=name, concat=concat, model_size=model_size)
-                aggregators.append(aggregator)
-            else:
-                aggregator = aggregators[layer]
-            # hidden representation at current layer for all support nodes that are various hops away
-            next_hidden = []
-            # as layer increases, the number of support nodes needed decreases
-            for hop in range(len(num_samples) - layer):
-                dim_mult = 2 if concat and (layer != 0) else 1
-                neigh_dims = [batch_size * support_sizes[hop], 
-                              num_samples[len(num_samples) - hop - 1], 
-                              dim_mult*dims[layer]]
-                h = aggregator((hidden[hop],
-                                tf.reshape(hidden[hop + 1], neigh_dims)))
-                next_hidden.append(h)
-            hidden = next_hidden
-        return hidden[0], aggregators
-
-    def _build(self):
-        labels = tf.reshape(
-                tf.cast(self.placeholders['batch2'], dtype=tf.int64),
-                [self.batch_size, 1])
-        self.neg_samples, _, _ = (tf.nn.fixed_unigram_candidate_sampler(
-            true_classes=labels,
-            num_true=1,
-            num_sampled=FLAGS.neg_sample_size,
-            unique=False,
-            range_max=len(self.degrees),
-            distortion=0.75,
-            unigrams=self.degrees.tolist()))
-
-           
-        # perform "convolution"
-        samples1, support_sizes1 = self.sample(self.inputs1, self.layer_infos)
-        samples2, support_sizes2 = self.sample(self.inputs2, self.layer_infos)
-        num_samples = [layer_info.num_samples for layer_info in self.layer_infos]
-        self.outputs1, self.aggregators = self.aggregate(samples1, [self.features], self.dims, num_samples,
-                support_sizes1, concat=self.concat, model_size=self.model_size)
-        self.outputs2, _ = self.aggregate(samples2, [self.features], self.dims, num_samples,
-                support_sizes2, aggregators=self.aggregators, concat=self.concat,
-                model_size=self.model_size)
-
-        neg_samples, neg_support_sizes = self.sample(self.neg_samples, self.layer_infos,
-            FLAGS.neg_sample_size)
-        self.neg_outputs, _ = self.aggregate(neg_samples, [self.features], self.dims, num_samples,
-                neg_support_sizes, batch_size=FLAGS.neg_sample_size, aggregators=self.aggregators,
-                concat=self.concat, model_size=self.model_size)
-
-        dim_mult = 2 if self.concat else 1
-        self.link_pred_layer = BipartiteEdgePredLayer(dim_mult*self.dims[-1],
-                dim_mult*self.dims[-1], self.placeholders, act=tf.nn.sigmoid, 
-                bilinear_weights=False,
-                name='edge_predict')
-
-        self.outputs1 = tf.nn.l2_normalize(self.outputs1, 1)
-        self.outputs2 = tf.nn.l2_normalize(self.outputs2, 1)
-        self.neg_outputs = tf.nn.l2_normalize(self.neg_outputs, 1)
-
-    def build(self):
-        self._build()
-
-        # TF graph management
-        self._loss()
-        self._accuracy()
-        self.loss = self.loss / tf.cast(self.batch_size, tf.float32)
-        grads_and_vars = self.optimizer.compute_gradients(self.loss)
-        clipped_grads_and_vars = [(tf.clip_by_value(grad, -5.0, 5.0) if grad is not None else None, var) 
-                for grad, var in grads_and_vars]
-        self.grad, _ = clipped_grads_and_vars[0]
-        self.opt_op = self.optimizer.apply_gradients(clipped_grads_and_vars)
-
-    def _loss(self):
-        for aggregator in self.aggregators:
-            for var in aggregator.vars.values():
-                self.loss += FLAGS.weight_decay * tf.nn.l2_loss(var)
-
-        self.loss += self.link_pred_layer.loss(self.outputs1, self.outputs2, self.neg_outputs) 
-        tf.summary.scalar('loss', self.loss)
-
-    def _accuracy(self):
-        # shape: [batch_size]
-        aff = self.link_pred_layer.affinity(self.outputs1, self.outputs2)
-        # shape : [batch_size x num_neg_samples]
-        self.neg_aff = self.link_pred_layer.neg_cost(self.outputs1, self.neg_outputs)
-        self.neg_aff = tf.reshape(self.neg_aff, [self.batch_size, FLAGS.neg_sample_size])
-        _aff = tf.expand_dims(aff, axis=1)
-        self.aff_all = tf.concat(axis=1, values=[self.neg_aff, _aff])
-        size = tf.shape(self.aff_all)[1]
-        _, indices_of_ranks = tf.nn.top_k(self.aff_all, k=size)
-        _, self.ranks = tf.nn.top_k(-indices_of_ranks, k=size)
-        self.mrr = tf.reduce_mean(tf.div(1.0, tf.cast(self.ranks[:, -1] + 1, tf.float32)))
-        tf.summary.scalar('mrr', self.mrr)
+def _check_future_separation(bundle: GraphBundle) -> tuple[Tensor, int]:
+    """Check every positive held out from inference graph, choose up to 8 test pairs."""
+    expected = bundle.folder / "positive_edges.edg"
+    if not expected.is_file():
+        raise FileNotFoundError(f"Manca la ground truth separata: {expected}")
+    existing = set(zip(bundle.edge_index[0].tolist(), bundle.edge_index[1].tolist()))
+    selected = []
+    count = 0
+    with expected.open("r", encoding="utf-8") as handle:
+        for number, line in enumerate(handle, 1):
+            cols = line.split()
+            if len(cols) != 2:
+                raise ValueError(f"positive_edges.edg: riga {number} malformata")
+            u, v = cols
+            if u not in bundle.id_map or v not in bundle.id_map:
+                raise ValueError(f"positive_edges.edg: riga {number}, ID sconosciuto")
+            pair = (bundle.id_map[u], bundle.id_map[v])
+            if pair[0] == pair[1] or pair in existing:
+                raise ValueError(f"Leakage: positivo futuro gia' presente nel grafo (riga {number})")
+            count += 1
+            if len(selected) < 8:
+                selected.append(pair)
+    if count == 0:
+        raise ValueError("Ground truth vuota: impossibile testare il decoder")
+    return torch.tensor(selected, dtype=torch.long), count
 
 
-class Node2VecModel(GeneralizedModel):
-    def __init__(self, placeholders, dict_size, degrees, name=None,
-                 nodevec_dim=50, lr=0.001, **kwargs):
-        """ Simple version of Node2Vec/DeepWalk algorithm.
+def _test_real_bundle(args: argparse.Namespace) -> None:
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise ValueError("CUDA richiesta, ma torch.cuda.is_available() e' False")
+    device = torch.device(
+        "cuda" if args.device == "auto" and torch.cuda.is_available() else
+        "cpu" if args.device == "auto" else args.device
+    )
+    root = args.data_root
+    if args.snapshot:
+        folder = root / "snapshots" / args.snapshot
+        prefix = "graph"
+    else:
+        folder = root / "transitions" / args.transition
+        prefix = "inference"
+    print(f"[INFO] Lettura bundle: {folder}")
+    bundle = load_bundle(folder, prefix=prefix)
+    print(f"[OK] Grafo: {bundle.num_nodes:,} utenti; {bundle.num_edges:,} archi; "
+          f"features={tuple(bundle.x.shape)}; utenti nuovi={int(bundle.new_node_mask.sum()):,}")
+    if prefix == "inference":
+        test_pairs, n_held_out = _check_future_separation(bundle)
+        print(f"[OK] Ground truth separata: {n_held_out:,} archi futuri, zero leakage strutturale")
+    else:
+        test_pairs = bundle.edge_index[:, :8].t().contiguous()
+        if test_pairs.numel() == 0:
+            raise ValueError("Grafo vuoto: impossibile testare il decoder")
+    neighborhoods = build_mean_neighborhoods(
+        bundle.edge_index, bundle.num_nodes, direction=args.direction, device=device,
+    )
+    model = DirectedGraphSAGELinkPredictor(
+        input_dim=bundle.x.shape[1], hidden_dim=args.hidden_dim,
+        embedding_dim=args.embedding_dim,
+        decoder_hidden_dim=args.hidden_dim,
+        direction=args.direction, dropout=0.1,
+    ).to(device).eval()
+    with torch.inference_mode():
+        z = model.encode(bundle.x.to(device), neighborhoods)
+        logits = model.score_logits(z, test_pairs.to(device))
+        probabilities = torch.sigmoid(logits)
+    if z.shape != (bundle.num_nodes, args.embedding_dim) or not bool(torch.isfinite(z).all().item()):
+        raise ValueError("Output GraphSAGE con shape inattesa o valori non finiti")
+    if (not bool(torch.isfinite(probabilities).all().item())
+            or not bool(((probabilities >= 0) & (probabilities <= 1)).all().item())):
+        raise ValueError("Decoder produce probabilita' non valide")
+    print(f"[OK] Forward {device}: embedding={tuple(z.shape)}; "
+          f"logits={tuple(logits.shape)}; sigmoid in [0,1]")
+    print("[NOTA] Pesi casuali, NON sono predizioni addestrate.")
+    print("[COMPLETATO] Test GraphSAGE/MLP terminato. Nessun file generato, nessun training.")
 
-        Args:
-            dict_size: the total number of nodes.
-            degrees: numpy array of node degrees, ordered as in the data's id_map
-            nodevec_dim: dimension of the vector representation of node.
-            lr: learning rate of optimizer.
-        """
 
-        super(Node2VecModel, self).__init__(**kwargs)
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--self-test", action="store_true", help="Test matematici senza dati reali")
+    parser.add_argument("--device", choices=("cpu", "cuda", "auto"), default="auto")
+    parser.add_argument("--direction", choices=("inout", "undirected"), default="inout")
+    parser.add_argument("--data-root", type=Path,
+                        default=PROJECT_ROOT / "processed" / "graphsage_temporal")
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--transition", default="2016-2021__to__2022")
+    choice.add_argument("--snapshot", default=None)
+    parser.add_argument("--hidden-dim", type=int, default=128)
+    parser.add_argument("--embedding-dim", type=int, default=128)
+    args = parser.parse_args()
+    _test_small_graph()
+    if not args.self_test:
+        _test_real_bundle(args)
+    else:
+        print("[COMPLETATO] Self-test interni superati: nessun dato reale letto")
 
-        self.placeholders = placeholders
-        self.degrees = degrees
-        self.inputs1 = placeholders["batch1"]
-        self.inputs2 = placeholders["batch2"]
 
-        self.batch_size = placeholders['batch_size']
-        self.hidden_dim = nodevec_dim
-
-        # following the tensorflow word2vec tutorial
-        self.target_embeds = tf.Variable(
-                tf.random_uniform([dict_size, nodevec_dim], -1, 1),
-                name="target_embeds")
-        self.context_embeds = tf.Variable(
-                tf.truncated_normal([dict_size, nodevec_dim],
-                stddev=1.0 / math.sqrt(nodevec_dim)),
-                name="context_embeds")
-        self.context_bias = tf.Variable(
-                tf.zeros([dict_size]),
-                name="context_bias")
-
-        self.optimizer = tf.train.GradientDescentOptimizer(learning_rate=lr)
-
-        self.build()
-
-    def _build(self):
-        labels = tf.reshape(
-                tf.cast(self.placeholders['batch2'], dtype=tf.int64),
-                [self.batch_size, 1])
-        self.neg_samples, _, _ = (tf.nn.fixed_unigram_candidate_sampler(
-            true_classes=labels,
-            num_true=1,
-            num_sampled=FLAGS.neg_sample_size,
-            unique=True,
-            range_max=len(self.degrees),
-            distortion=0.75,
-            unigrams=self.degrees.tolist()))
-
-        self.outputs1 = tf.nn.embedding_lookup(self.target_embeds, self.inputs1)
-        self.outputs2 = tf.nn.embedding_lookup(self.context_embeds, self.inputs2)
-        self.outputs2_bias = tf.nn.embedding_lookup(self.context_bias, self.inputs2)
-        self.neg_outputs = tf.nn.embedding_lookup(self.context_embeds, self.neg_samples)
-        self.neg_outputs_bias = tf.nn.embedding_lookup(self.context_bias, self.neg_samples)
-
-        self.link_pred_layer = BipartiteEdgePredLayer(self.hidden_dim, self.hidden_dim,
-                self.placeholders, bilinear_weights=False)
-
-    def build(self):
-        self._build()
-        # TF graph management
-        self._loss()
-        self._minimize()
-        self._accuracy()
-
-    def _minimize(self):
-        self.opt_op = self.optimizer.minimize(self.loss)
-
-    def _loss(self):
-        aff = tf.reduce_sum(tf.multiply(self.outputs1, self.outputs2), 1) + self.outputs2_bias
-        neg_aff = tf.matmul(self.outputs1, tf.transpose(self.neg_outputs)) + self.neg_outputs_bias
-        true_xent = tf.nn.sigmoid_cross_entropy_with_logits(
-                labels=tf.ones_like(aff), logits=aff)
-        negative_xent = tf.nn.sigmoid_cross_entropy_with_logits(
-                labels=tf.zeros_like(neg_aff), logits=neg_aff)
-        loss = tf.reduce_sum(true_xent) + tf.reduce_sum(negative_xent)
-        self.loss = loss / tf.cast(self.batch_size, tf.float32)
-        tf.summary.scalar('loss', self.loss)
-        
-    def _accuracy(self):
-        # shape: [batch_size]
-        aff = self.link_pred_layer.affinity(self.outputs1, self.outputs2)
-       # shape : [batch_size x num_neg_samples]
-        self.neg_aff = self.link_pred_layer.neg_cost(self.outputs1, self.neg_outputs)
-        self.neg_aff = tf.reshape(self.neg_aff, [self.batch_size, FLAGS.neg_sample_size])
-        _aff = tf.expand_dims(aff, axis=1)
-        self.aff_all = tf.concat(axis=1, values=[self.neg_aff, _aff])
-        size = tf.shape(self.aff_all)[1]
-        _, indices_of_ranks = tf.nn.top_k(self.aff_all, k=size)
-        _, self.ranks = tf.nn.top_k(-indices_of_ranks, k=size)
-        self.mrr = tf.reduce_mean(tf.div(1.0, tf.cast(self.ranks[:, -1] + 1, tf.float32)))
-        tf.summary.scalar('mrr', self.mrr)
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, AssertionError, KeyError) as exc:
+        raise SystemExit(f"[ERRORE GraphSAGE] {exc}") from exc

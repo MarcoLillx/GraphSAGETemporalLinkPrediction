@@ -1,128 +1,53 @@
-from __future__ import division
-from __future__ import print_function
+"""Directed pair decoder for temporal GraphSAGE link prediction (PyTorch).
 
-from graphsage.inits import zeros
-from graphsage.layers import Layer
-import tensorflow as tf
+The original TF1 `BipartiteEdgePredLayer` uses a skip-gram/dot-product score.
+A dot product is symmetric: score(u,v) == score(v,u). Here we deliberately
+replace it with an ORDERED-pair MLP: score(u -> v) may differ from score(v -> u).
 
-flags = tf.app.flags
-FLAGS = flags.FLAGS
+Returns LOGITS, to be used with torch.nn.BCEWithLogitsLoss; sigmoid is only
+for presenting probabilities after training. No sampling or training here.
+"""
+
+from __future__ import annotations
+
+import torch
+from torch import Tensor, nn
 
 
-class BipartiteEdgePredLayer(Layer):
-    def __init__(self, input_dim1, input_dim2, placeholders, dropout=False, act=tf.nn.sigmoid,
-            loss_fn='xent', neg_sample_weights=1.0,
-            bias=False, bilinear_weights=False, **kwargs):
-        """
-        Basic class that applies skip-gram-like loss
-        (i.e., dot product of node+target and node and negative samples)
-        Args:
-            bilinear_weights: use a bilinear weight for affinity calculation: u^T A v. If set to
-                false, it is assumed that input dimensions are the same and the affinity will be 
-                based on dot product.
-        """
-        super(BipartiteEdgePredLayer, self).__init__(**kwargs)
-        self.input_dim1 = input_dim1
-        self.input_dim2 = input_dim2
-        self.act = act
-        self.bias = bias
-        self.eps = 1e-7
+class DirectedMLPDecoder(nn.Module):
+    """MLP over [z_src, z_dst, |z_src-z_dst|, z_src*z_dst]."""
 
-        # Margin for hinge loss
-        self.margin = 0.1
-        self.neg_sample_weights = neg_sample_weights
+    def __init__(self, embedding_dim: int = 128, hidden_dim: int = 128,
+                 dropout: float = 0.1) -> None:
+        super().__init__()
+        if embedding_dim < 1 or hidden_dim < 1:
+            raise ValueError("embedding_dim e hidden_dim devono essere positivi")
+        if not (0 <= dropout < 1):
+            raise ValueError("dropout deve essere in [0,1)")
+        self.mlp = nn.Sequential(
+            nn.Linear(4 * embedding_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, 1),
+        )
 
-        self.bilinear_weights = bilinear_weights
+    def forward(self, embeddings: Tensor, pairs: Tensor) -> Tensor:
+        """Score ordered node index pairs [B, 2], source first, target second."""
+        if embeddings.ndim != 2:
+            raise ValueError("embeddings deve avere shape [N, D]")
+        if pairs.ndim != 2 or pairs.shape[1] != 2 or pairs.dtype != torch.long:
+            raise ValueError("pairs deve essere un LongTensor [B, 2]")
+        if pairs.device != embeddings.device:
+            raise ValueError("pairs e embeddings devono essere sullo stesso device")
+        if pairs.numel():
+            if bool(((pairs < 0) | (pairs >= embeddings.shape[0])).any().item()):
+                raise ValueError("pairs contiene indici fuori intervallo")
+        src = embeddings[pairs[:, 0]]
+        dst = embeddings[pairs[:, 1]]
+        vectors = torch.cat((src, dst, (src - dst).abs(), src * dst), dim=-1)
+        return self.mlp(vectors).squeeze(-1)
 
-        if dropout:
-            self.dropout = placeholders['dropout']
-        else:
-            self.dropout = 0.
-
-        # output a likelihood term
-        self.output_dim = 1
-        with tf.variable_scope(self.name + '_vars'):
-            # bilinear form
-            if bilinear_weights:
-                #self.vars['weights'] = glorot([input_dim1, input_dim2],
-                #                              name='pred_weights')
-                self.vars['weights'] = tf.get_variable(
-                        'pred_weights', 
-                        shape=(input_dim1, input_dim2),
-                        dtype=tf.float32, 
-                        initializer=tf.contrib.layers.xavier_initializer())
-
-            if self.bias:
-                self.vars['bias'] = zeros([self.output_dim], name='bias')
-
-        if loss_fn == 'xent':
-            self.loss_fn = self._xent_loss
-        elif loss_fn == 'skipgram':
-            self.loss_fn = self._skipgram_loss
-        elif loss_fn == 'hinge':
-            self.loss_fn = self._hinge_loss
-
-        if self.logging:
-            self._log_vars()
-
-    def affinity(self, inputs1, inputs2):
-        """ Affinity score between batch of inputs1 and inputs2.
-        Args:
-            inputs1: tensor of shape [batch_size x feature_size].
-        """
-        # shape: [batch_size, input_dim1]
-        if self.bilinear_weights:
-            prod = tf.matmul(inputs2, tf.transpose(self.vars['weights']))
-            self.prod = prod
-            result = tf.reduce_sum(inputs1 * prod, axis=1)
-        else:
-            result = tf.reduce_sum(inputs1 * inputs2, axis=1)
-        return result
-
-    def neg_cost(self, inputs1, neg_samples, hard_neg_samples=None):
-        """ For each input in batch, compute the sum of its affinity to negative samples.
-
-        Returns:
-            Tensor of shape [batch_size x num_neg_samples]. For each node, a list of affinities to
-                negative samples is computed.
-        """
-        if self.bilinear_weights:
-            inputs1 = tf.matmul(inputs1, self.vars['weights'])
-        neg_aff = tf.matmul(inputs1, tf.transpose(neg_samples))
-        return neg_aff
-
-    def loss(self, inputs1, inputs2, neg_samples):
-        """ negative sampling loss.
-        Args:
-            neg_samples: tensor of shape [num_neg_samples x input_dim2]. Negative samples for all
-            inputs in batch inputs1.
-        """
-        return self.loss_fn(inputs1, inputs2, neg_samples)
-
-    def _xent_loss(self, inputs1, inputs2, neg_samples, hard_neg_samples=None):
-        aff = self.affinity(inputs1, inputs2)
-        neg_aff = self.neg_cost(inputs1, neg_samples, hard_neg_samples)
-        true_xent = tf.nn.sigmoid_cross_entropy_with_logits(
-                labels=tf.ones_like(aff), logits=aff)
-        negative_xent = tf.nn.sigmoid_cross_entropy_with_logits(
-                labels=tf.zeros_like(neg_aff), logits=neg_aff)
-        loss = tf.reduce_sum(true_xent) + self.neg_sample_weights * tf.reduce_sum(negative_xent)
-        return loss
-
-    def _skipgram_loss(self, inputs1, inputs2, neg_samples, hard_neg_samples=None):
-        aff = self.affinity(inputs1, inputs2)
-        neg_aff = self.neg_cost(inputs1, neg_samples, hard_neg_samples)
-        neg_cost = tf.log(tf.reduce_sum(tf.exp(neg_aff), axis=1))
-        loss = tf.reduce_sum(aff - neg_cost)
-        return loss
-
-    def _hinge_loss(self, inputs1, inputs2, neg_samples, hard_neg_samples=None):
-        aff = self.affinity(inputs1, inputs2)
-        neg_aff = self.neg_cost(inputs1, neg_samples, hard_neg_samples)
-        diff = tf.nn.relu(tf.subtract(neg_aff, tf.expand_dims(aff, 1) - self.margin), name='diff')
-        loss = tf.reduce_sum(diff)
-        self.neg_shape = tf.shape(neg_aff)
-        return loss
-
-    def weights_norm(self):
-        return tf.nn.l2_norm(self.vars['weights'])
+    @torch.no_grad()
+    def probabilities(self, embeddings: Tensor, pairs: Tensor) -> Tensor:
+        """Sigmoid of logits; scores are NOT calibrated before fitting."""
+        return torch.sigmoid(self(embeddings, pairs))

@@ -1,450 +1,174 @@
-import tensorflow as tf
+"""GraphSAGE mean aggregation in PyTorch for temporal directed graphs.
 
-from .layers import Layer, Dense
-from .inits import glorot, zeros
+Adapted from the original TensorFlow 1 GraphSAGE `aggregators.py` (Hamilton,
+Ying & Leskovec, 2017). We preserve the mean-neighbor + self-feature principle.
 
-class MeanAggregator(Layer):
-    """
-    Aggregates via mean followed by matmul and non-linearity.
-    """
+Direction modes:
+  - 'inout': separate mean of followers (incoming) and followed users (outgoing).
+    This is an explicit directed extension to the original GraphSAGE mean model.
+  - 'undirected': mean of the UNIQUE union of in/out neighbors.
 
-    def __init__(self, input_dim, output_dim, neigh_input_dim=None,
-            dropout=0., bias=False, act=tf.nn.relu, 
-            name=None, concat=False, **kwargs):
-        super(MeanAggregator, self).__init__(**kwargs)
+This first implementation aggregates ALL observed neighbors via sparse matrices.
+It does NOT implement GraphSAGE's stochastic neighbor sampling yet. The
+neighbor graph must include only edges legitimately observed at the time used.
+"""
 
-        self.dropout = dropout
-        self.bias = bias
-        self.act = act
-        self.concat = concat
+from __future__ import annotations
 
-        if neigh_input_dim is None:
-            neigh_input_dim = input_dim
+from dataclasses import dataclass
+from typing import Literal
 
-        if name is not None:
-            name = '/' + name
-        else:
-            name = ''
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
 
-        with tf.variable_scope(self.name + name + '_vars'):
-            self.vars['neigh_weights'] = glorot([neigh_input_dim, output_dim],
-                                                        name='neigh_weights')
-            self.vars['self_weights'] = glorot([input_dim, output_dim],
-                                                        name='self_weights')
-            if self.bias:
-                self.vars['bias'] = zeros([self.output_dim], name='bias')
+Direction = Literal["inout", "undirected"]
 
-        if self.logging:
-            self._log_vars()
 
-        self.input_dim = input_dim
-        self.output_dim = output_dim
+@dataclass(frozen=True)
+class MeanNeighborhoods:
+    """Row-normalized sparse adjacency matrices, shared by GraphSAGE layers.
 
-    def _call(self, inputs):
-        self_vecs, neigh_vecs = inputs
-
-        neigh_vecs = tf.nn.dropout(neigh_vecs, 1-self.dropout)
-        self_vecs = tf.nn.dropout(self_vecs, 1-self.dropout)
-        neigh_means = tf.reduce_mean(neigh_vecs, axis=1)
-       
-        # [nodes] x [out_dim]
-        from_neighs = tf.matmul(neigh_means, self.vars['neigh_weights'])
-
-        from_self = tf.matmul(self_vecs, self.vars["self_weights"])
-         
-        if not self.concat:
-            output = tf.add_n([from_self, from_neighs])
-        else:
-            output = tf.concat([from_self, from_neighs], axis=1)
-
-        # bias
-        if self.bias:
-            output += self.vars['bias']
-       
-        return self.act(output)
-
-class GCNAggregator(Layer):
-    """
-    Aggregates via mean followed by matmul and non-linearity.
-    Same matmul parameters are used self vector and neighbor vectors.
+    incoming[v, u] = 1/in_degree(v) for an edge u -> v.
+    outgoing[u, v] = 1/out_degree(u) for an edge u -> v.
+    An isolated vertex produces all-zero neighbor averages.
     """
 
-    def __init__(self, input_dim, output_dim, neigh_input_dim=None,
-            dropout=0., bias=False, act=tf.nn.relu, name=None, concat=False, **kwargs):
-        super(GCNAggregator, self).__init__(**kwargs)
+    direction: Direction
+    num_nodes: int
+    incoming: Tensor | None = None
+    outgoing: Tensor | None = None
+    undirected: Tensor | None = None
 
-        self.dropout = dropout
-        self.bias = bias
-        self.act = act
-        self.concat = concat
-
-        if neigh_input_dim is None:
-            neigh_input_dim = input_dim
-
-        if name is not None:
-            name = '/' + name
+    def aggregate(self, features: Tensor) -> tuple[Tensor, ...]:
+        if features.ndim != 2 or features.shape[0] != self.num_nodes:
+            raise ValueError("Shape feature incompatible con l'adiacenza")
+        if self.direction == "inout":
+            if self.incoming is None or self.outgoing is None:
+                raise ValueError("Adiacenze entranti/uscenti non inizializzate")
+            matrices = (self.incoming, self.outgoing)
+        elif self.direction == "undirected":
+            if self.undirected is None:
+                raise ValueError("Adiacenza non orientata non inizializzata")
+            matrices = (self.undirected,)
         else:
-            name = ''
-
-        with tf.variable_scope(self.name + name + '_vars'):
-            self.vars['weights'] = glorot([neigh_input_dim, output_dim],
-                                                        name='neigh_weights')
-            if self.bias:
-                self.vars['bias'] = zeros([self.output_dim], name='bias')
-
-        if self.logging:
-            self._log_vars()
-
-        self.input_dim = input_dim
-        self.output_dim = output_dim
-
-    def _call(self, inputs):
-        self_vecs, neigh_vecs = inputs
-
-        neigh_vecs = tf.nn.dropout(neigh_vecs, 1-self.dropout)
-        self_vecs = tf.nn.dropout(self_vecs, 1-self.dropout)
-        means = tf.reduce_mean(tf.concat([neigh_vecs, 
-            tf.expand_dims(self_vecs, axis=1)], axis=1), axis=1)
-       
-        # [nodes] x [out_dim]
-        output = tf.matmul(means, self.vars['weights'])
-
-        # bias
-        if self.bias:
-            output += self.vars['bias']
-       
-        return self.act(output)
+            raise ValueError(f"Modalita' non riconosciuta: {self.direction}")
+        for matrix in matrices:
+            if matrix.device != features.device or matrix.dtype != features.dtype:
+                raise ValueError("Features e adiacenze devono avere device e dtype coincidenti")
+        return tuple(torch.sparse.mm(a, features) for a in matrices)
 
 
-class MaxPoolingAggregator(Layer):
-    """ Aggregates via max-pooling over MLP functions.
+def _unique_sparse_indices(row: Tensor, col: Tensor, n: int, device: torch.device) -> Tensor:
+    """Deduplicate oriented pairs; indexes are rows receiving neighbor messages."""
+    if row.numel() == 0:
+        return torch.empty((2, 0), dtype=torch.long, device=device)
+    indices = torch.stack((row, col), dim=0).to(device=device)
+    ones = torch.ones(indices.shape[1], dtype=torch.float32, device=device)
+    return torch.sparse_coo_tensor(
+        indices, ones, (n, n), device=device, check_invariants=True
+    ).coalesce().indices()
+
+
+def _row_mean_matrix(indices: Tensor, n: int, device: torch.device) -> Tensor:
+    """Sparse A such that (A @ X)[v] is the mean of X over neighbors of v."""
+    rows = indices[0]
+    degree = torch.bincount(rows, minlength=n).to(dtype=torch.float32)
+    weights = degree.clamp_min(1.0)[rows].reciprocal()
+    return torch.sparse_coo_tensor(
+        indices, weights, (n, n), dtype=torch.float32, device=device,
+        check_invariants=True,
+    ).coalesce()
+
+
+def build_mean_neighborhoods(
+    edge_index: Tensor,
+    num_nodes: int,
+    *,
+    direction: Direction = "inout",
+    device: torch.device | str = "cpu",
+) -> MeanNeighborhoods:
+    """Build neighborhoods from a directed edge list of node INDICES.
+
+    Args:
+        edge_index: int64 tensor [2, E], edge_index[0] -> edge_index[1].
+        num_nodes: includes zero-degree nodes.
+        direction: inout (directed extension) or undirected (GraphSAGE-like).
+        device: PyTorch device for sparse adjacency.
+
+    Does not access targets/ground truth; pass *only* observed edges.
+    Duplicates are removed. Self-loops are rejected, to retain a distinct
+    self-feature path and avoid accidental double-counting.
     """
-    def __init__(self, input_dim, output_dim, model_size="small", neigh_input_dim=None,
-            dropout=0., bias=False, act=tf.nn.relu, name=None, concat=False, **kwargs):
-        super(MaxPoolingAggregator, self).__init__(**kwargs)
+    if num_nodes < 1:
+        raise ValueError("num_nodes deve essere positivo")
+    if direction not in ("inout", "undirected"):
+        raise ValueError("direction deve essere 'inout' o 'undirected'")
+    if edge_index.ndim != 2 or edge_index.shape[0] != 2 or edge_index.dtype != torch.long:
+        raise ValueError("edge_index deve essere un LongTensor [2, E]")
+    dev = torch.device(device)
+    edges = edge_index.to(device=dev)
+    if edges.numel():
+        if bool(((edges < 0) | (edges >= num_nodes)).any().item()):
+            raise ValueError("edge_index contiene indici fuori intervallo")
+        if bool((edges[0] == edges[1]).any().item()):
+            raise ValueError("Self-loop nel grafo: escluderli prima dell'aggregazione")
 
-        self.dropout = dropout
-        self.bias = bias
-        self.act = act
-        self.concat = concat
+    src, dst = edges[0], edges[1]
+    if direction == "inout":
+        incoming = _row_mean_matrix(_unique_sparse_indices(dst, src, num_nodes, dev), num_nodes, dev)
+        outgoing = _row_mean_matrix(_unique_sparse_indices(src, dst, num_nodes, dev), num_nodes, dev)
+        return MeanNeighborhoods(
+            direction=direction, num_nodes=num_nodes,
+            incoming=incoming, outgoing=outgoing,
+        )
 
-        if neigh_input_dim is None:
-            neigh_input_dim = input_dim
+    neighbors = _unique_sparse_indices(
+        torch.cat((src, dst)), torch.cat((dst, src)), num_nodes, dev
+    )
+    return MeanNeighborhoods(
+        direction=direction, num_nodes=num_nodes,
+        undirected=_row_mean_matrix(neighbors, num_nodes, dev),
+    )
 
-        if name is not None:
-            name = '/' + name
-        else:
-            name = ''
 
-        if model_size == "small":
-            hidden_dim = self.hidden_dim = 512
-        elif model_size == "big":
-            hidden_dim = self.hidden_dim = 1024
+class MeanAggregator(nn.Module):
+    """Mean aggregator for a single GraphSAGE layer.
 
-        self.mlp_layers = []
-        self.mlp_layers.append(Dense(input_dim=neigh_input_dim,
-                                 output_dim=hidden_dim,
-                                 act=tf.nn.relu,
-                                 dropout=dropout,
-                                 sparse_inputs=False,
-                                 logging=self.logging))
-
-        with tf.variable_scope(self.name + name + '_vars'):
-            self.vars['neigh_weights'] = glorot([hidden_dim, output_dim],
-                                                        name='neigh_weights')
-           
-            self.vars['self_weights'] = glorot([input_dim, output_dim],
-                                                        name='self_weights')
-            if self.bias:
-                self.vars['bias'] = zeros([self.output_dim], name='bias')
-
-        if self.logging:
-            self._log_vars()
-
-        self.input_dim = input_dim
-        self.output_dim = output_dim
-        self.neigh_input_dim = neigh_input_dim
-
-    def _call(self, inputs):
-        self_vecs, neigh_vecs = inputs
-        neigh_h = neigh_vecs
-
-        dims = tf.shape(neigh_h)
-        batch_size = dims[0]
-        num_neighbors = dims[1]
-        # [nodes * sampled neighbors] x [hidden_dim]
-        h_reshaped = tf.reshape(neigh_h, (batch_size * num_neighbors, self.neigh_input_dim))
-
-        for l in self.mlp_layers:
-            h_reshaped = l(h_reshaped)
-        neigh_h = tf.reshape(h_reshaped, (batch_size, num_neighbors, self.hidden_dim))
-        neigh_h = tf.reduce_max(neigh_h, axis=1)
-        
-        from_neighs = tf.matmul(neigh_h, self.vars['neigh_weights'])
-        from_self = tf.matmul(self_vecs, self.vars["self_weights"])
-        
-        if not self.concat:
-            output = tf.add_n([from_self, from_neighs])
-        else:
-            output = tf.concat([from_self, from_neighs], axis=1)
-
-        # bias
-        if self.bias:
-            output += self.vars['bias']
-       
-        return self.act(output)
-
-class MeanPoolingAggregator(Layer):
-    """ Aggregates via mean-pooling over MLP functions.
+    Canonical mean: W [self || mean(neighbors)] followed by ReLU and optional
+    L2 normalization (Algorithm 1). The 'inout' variant concatenates
+    [self || mean(in) || mean(out)] instead of treating directions as identical.
+    This matches the linear self/neigh projection of the legacy mean aggregator
+    (with concat=False) up to reparameterization of the weights.
     """
-    def __init__(self, input_dim, output_dim, model_size="small", neigh_input_dim=None,
-            dropout=0., bias=False, act=tf.nn.relu, name=None, concat=False, **kwargs):
-        super(MeanPoolingAggregator, self).__init__(**kwargs)
 
-        self.dropout = dropout
-        self.bias = bias
-        self.act = act
-        self.concat = concat
+    def __init__(
+        self,
+        input_dim: int,
+        output_dim: int,
+        *,
+        direction: Direction = "inout",
+        dropout: float = 0.1,
+        normalize: bool = True,
+    ) -> None:
+        super().__init__()
+        if input_dim < 1 or output_dim < 1:
+            raise ValueError("input_dim e output_dim devono essere positivi")
+        if direction not in ("inout", "undirected"):
+            raise ValueError("direction deve essere 'inout' o 'undirected'")
+        if not (0 <= dropout < 1):
+            raise ValueError("dropout deve essere in [0, 1)")
+        self.direction = direction
+        self.normalize = normalize
+        self.dropout = nn.Dropout(dropout)
+        self.linear = nn.Linear(input_dim * (3 if direction == "inout" else 2), output_dim)
+        nn.init.xavier_uniform_(self.linear.weight)
+        nn.init.zeros_(self.linear.bias)
 
-        if neigh_input_dim is None:
-            neigh_input_dim = input_dim
-
-        if name is not None:
-            name = '/' + name
-        else:
-            name = ''
-
-        if model_size == "small":
-            hidden_dim = self.hidden_dim = 512
-        elif model_size == "big":
-            hidden_dim = self.hidden_dim = 1024
-
-        self.mlp_layers = []
-        self.mlp_layers.append(Dense(input_dim=neigh_input_dim,
-                                 output_dim=hidden_dim,
-                                 act=tf.nn.relu,
-                                 dropout=dropout,
-                                 sparse_inputs=False,
-                                 logging=self.logging))
-
-        with tf.variable_scope(self.name + name + '_vars'):
-            self.vars['neigh_weights'] = glorot([hidden_dim, output_dim],
-                                                        name='neigh_weights')
-           
-            self.vars['self_weights'] = glorot([input_dim, output_dim],
-                                                        name='self_weights')
-            if self.bias:
-                self.vars['bias'] = zeros([self.output_dim], name='bias')
-
-        if self.logging:
-            self._log_vars()
-
-        self.input_dim = input_dim
-        self.output_dim = output_dim
-        self.neigh_input_dim = neigh_input_dim
-
-    def _call(self, inputs):
-        self_vecs, neigh_vecs = inputs
-        neigh_h = neigh_vecs
-
-        dims = tf.shape(neigh_h)
-        batch_size = dims[0]
-        num_neighbors = dims[1]
-        # [nodes * sampled neighbors] x [hidden_dim]
-        h_reshaped = tf.reshape(neigh_h, (batch_size * num_neighbors, self.neigh_input_dim))
-
-        for l in self.mlp_layers:
-            h_reshaped = l(h_reshaped)
-        neigh_h = tf.reshape(h_reshaped, (batch_size, num_neighbors, self.hidden_dim))
-        neigh_h = tf.reduce_mean(neigh_h, axis=1)
-        
-        from_neighs = tf.matmul(neigh_h, self.vars['neigh_weights'])
-        from_self = tf.matmul(self_vecs, self.vars["self_weights"])
-        
-        if not self.concat:
-            output = tf.add_n([from_self, from_neighs])
-        else:
-            output = tf.concat([from_self, from_neighs], axis=1)
-
-        # bias
-        if self.bias:
-            output += self.vars['bias']
-       
-        return self.act(output)
-
-
-class TwoMaxLayerPoolingAggregator(Layer):
-    """ Aggregates via pooling over two MLP functions.
-    """
-    def __init__(self, input_dim, output_dim, model_size="small", neigh_input_dim=None,
-            dropout=0., bias=False, act=tf.nn.relu, name=None, concat=False, **kwargs):
-        super(TwoMaxLayerPoolingAggregator, self).__init__(**kwargs)
-
-        self.dropout = dropout
-        self.bias = bias
-        self.act = act
-        self.concat = concat
-
-        if neigh_input_dim is None:
-            neigh_input_dim = input_dim
-
-        if name is not None:
-            name = '/' + name
-        else:
-            name = ''
-
-        if model_size == "small":
-            hidden_dim_1 = self.hidden_dim_1 = 512
-            hidden_dim_2 = self.hidden_dim_2 = 256
-        elif model_size == "big":
-            hidden_dim_1 = self.hidden_dim_1 = 1024
-            hidden_dim_2 = self.hidden_dim_2 = 512
-
-        self.mlp_layers = []
-        self.mlp_layers.append(Dense(input_dim=neigh_input_dim,
-                                 output_dim=hidden_dim_1,
-                                 act=tf.nn.relu,
-                                 dropout=dropout,
-                                 sparse_inputs=False,
-                                 logging=self.logging))
-        self.mlp_layers.append(Dense(input_dim=hidden_dim_1,
-                                 output_dim=hidden_dim_2,
-                                 act=tf.nn.relu,
-                                 dropout=dropout,
-                                 sparse_inputs=False,
-                                 logging=self.logging))
-
-
-        with tf.variable_scope(self.name + name + '_vars'):
-            self.vars['neigh_weights'] = glorot([hidden_dim_2, output_dim],
-                                                        name='neigh_weights')
-           
-            self.vars['self_weights'] = glorot([input_dim, output_dim],
-                                                        name='self_weights')
-            if self.bias:
-                self.vars['bias'] = zeros([self.output_dim], name='bias')
-
-        if self.logging:
-            self._log_vars()
-
-        self.input_dim = input_dim
-        self.output_dim = output_dim
-        self.neigh_input_dim = neigh_input_dim
-
-    def _call(self, inputs):
-        self_vecs, neigh_vecs = inputs
-        neigh_h = neigh_vecs
-
-        dims = tf.shape(neigh_h)
-        batch_size = dims[0]
-        num_neighbors = dims[1]
-        # [nodes * sampled neighbors] x [hidden_dim]
-        h_reshaped = tf.reshape(neigh_h, (batch_size * num_neighbors, self.neigh_input_dim))
-
-        for l in self.mlp_layers:
-            h_reshaped = l(h_reshaped)
-        neigh_h = tf.reshape(h_reshaped, (batch_size, num_neighbors, self.hidden_dim_2))
-        neigh_h = tf.reduce_max(neigh_h, axis=1)
-        
-        from_neighs = tf.matmul(neigh_h, self.vars['neigh_weights'])
-        from_self = tf.matmul(self_vecs, self.vars["self_weights"])
-        
-        if not self.concat:
-            output = tf.add_n([from_self, from_neighs])
-        else:
-            output = tf.concat([from_self, from_neighs], axis=1)
-
-        # bias
-        if self.bias:
-            output += self.vars['bias']
-       
-        return self.act(output)
-
-class SeqAggregator(Layer):
-    """ Aggregates via a standard LSTM.
-    """
-    def __init__(self, input_dim, output_dim, model_size="small", neigh_input_dim=None,
-            dropout=0., bias=False, act=tf.nn.relu, name=None,  concat=False, **kwargs):
-        super(SeqAggregator, self).__init__(**kwargs)
-
-        self.dropout = dropout
-        self.bias = bias
-        self.act = act
-        self.concat = concat
-
-        if neigh_input_dim is None:
-            neigh_input_dim = input_dim
-
-        if name is not None:
-            name = '/' + name
-        else:
-            name = ''
-
-        if model_size == "small":
-            hidden_dim = self.hidden_dim = 128
-        elif model_size == "big":
-            hidden_dim = self.hidden_dim = 256
-
-        with tf.variable_scope(self.name + name + '_vars'):
-            self.vars['neigh_weights'] = glorot([hidden_dim, output_dim],
-                                                        name='neigh_weights')
-           
-            self.vars['self_weights'] = glorot([input_dim, output_dim],
-                                                        name='self_weights')
-            if self.bias:
-                self.vars['bias'] = zeros([self.output_dim], name='bias')
-
-        if self.logging:
-            self._log_vars()
-
-        self.input_dim = input_dim
-        self.output_dim = output_dim
-        self.neigh_input_dim = neigh_input_dim
-        self.cell = tf.contrib.rnn.BasicLSTMCell(self.hidden_dim)
-
-    def _call(self, inputs):
-        self_vecs, neigh_vecs = inputs
-
-        dims = tf.shape(neigh_vecs)
-        batch_size = dims[0]
-        initial_state = self.cell.zero_state(batch_size, tf.float32)
-        used = tf.sign(tf.reduce_max(tf.abs(neigh_vecs), axis=2))
-        length = tf.reduce_sum(used, axis=1)
-        length = tf.maximum(length, tf.constant(1.))
-        length = tf.cast(length, tf.int32)
-
-        with tf.variable_scope(self.name) as scope:
-            try:
-                rnn_outputs, rnn_states = tf.nn.dynamic_rnn(
-                        self.cell, neigh_vecs,
-                        initial_state=initial_state, dtype=tf.float32, time_major=False,
-                        sequence_length=length)
-            except ValueError:
-                scope.reuse_variables()
-                rnn_outputs, rnn_states = tf.nn.dynamic_rnn(
-                        self.cell, neigh_vecs,
-                        initial_state=initial_state, dtype=tf.float32, time_major=False,
-                        sequence_length=length)
-        batch_size = tf.shape(rnn_outputs)[0]
-        max_len = tf.shape(rnn_outputs)[1]
-        out_size = int(rnn_outputs.get_shape()[2])
-        index = tf.range(0, batch_size) * max_len + (length - 1)
-        flat = tf.reshape(rnn_outputs, [-1, out_size])
-        neigh_h = tf.gather(flat, index)
-
-        from_neighs = tf.matmul(neigh_h, self.vars['neigh_weights'])
-        from_self = tf.matmul(self_vecs, self.vars["self_weights"])
-         
-        output = tf.add_n([from_self, from_neighs])
-
-        if not self.concat:
-            output = tf.add_n([from_self, from_neighs])
-        else:
-            output = tf.concat([from_self, from_neighs], axis=1)
-
-        # bias
-        if self.bias:
-            output += self.vars['bias']
-       
-        return self.act(output)
-
+    def forward(self, features: Tensor, neighborhoods: MeanNeighborhoods) -> Tensor:
+        if neighborhoods.direction != self.direction:
+            raise ValueError("Modalita' dell'aggregatore diversa da quella del grafo")
+        features = self.dropout(features)
+        inputs = (features, *neighborhoods.aggregate(features))
+        result = F.relu(self.linear(torch.cat(inputs, dim=-1)))
+        return F.normalize(result, p=2, dim=-1) if self.normalize else result
