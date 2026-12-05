@@ -34,22 +34,26 @@ Esempi:
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
 import json
 import os
+import platform
 import random
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .aggregators import MeanNeighborhoods, build_mean_neighborhoods
 from .metrics import best_f1_threshold, binary_evaluation
 from .minibatch import SampledPairs, TransitionPairs, load_transition, sample_directed_negatives
-from .models import DirectedGraphSAGELinkPredictor, PROJECT_ROOT
+from .models import DirectedGraphSAGELinkPredictor, FeatureOnlyLinkPredictor, PROJECT_ROOT
 
 TRAIN_TRANSITIONS = (
     "2016-2021__to__2022",
@@ -105,7 +109,7 @@ class FeatureScaler:
 class RuntimeContext:
     data: TransitionPairs
     features: Tensor  # normalized, on device
-    neighborhoods: MeanNeighborhoods
+    neighborhoods: MeanNeighborhoods | None
 
 
 def fix_seeds(seed: int) -> None:
@@ -130,15 +134,22 @@ def resolve_device(name: str) -> torch.device:
 
 
 def prepare_context(data: TransitionPairs, scaler: FeatureScaler,
-                    device: torch.device, direction: str) -> RuntimeContext:
+                    device: torch.device, direction: str,
+                    *, model_type: str = "graphsage") -> RuntimeContext:
     features = scaler.transform(data.bundle.x).to(device=device)
-    neighborhoods = build_mean_neighborhoods(
-        data.bundle.edge_index, data.bundle.num_nodes, direction=direction, device=device
-    )
+    # Important for the ablation: do NOT construct or use any adjacency at all.
+    if model_type == "features_only":
+        neighborhoods = None
+    elif model_type == "graphsage":
+        neighborhoods = build_mean_neighborhoods(
+            data.bundle.edge_index, data.bundle.num_nodes, direction=direction, device=device
+        )
+    else:
+        raise ValueError(f"Tipo di modello sconosciuto: {model_type}")
     return RuntimeContext(data, features, neighborhoods)
 
 
-def train_one_context(model: DirectedGraphSAGELinkPredictor,
+def train_one_context(model: nn.Module,
                       optimizer: torch.optim.Optimizer,
                       context: RuntimeContext, examples: SampledPairs,
                       *, batch_size: int, seed: int, clip_grad: float) -> float:
@@ -182,7 +193,7 @@ def train_one_context(model: DirectedGraphSAGELinkPredictor,
 
 
 @torch.inference_mode()
-def predict_probabilities(model: DirectedGraphSAGELinkPredictor,
+def predict_probabilities(model: nn.Module,
                           context: RuntimeContext, examples: SampledPairs,
                           *, batch_size: int) -> np.ndarray:
     model.eval()
@@ -267,6 +278,141 @@ def _atomic_json(path: Path, payload: dict) -> None:
             os.unlink(temporary)
 
 
+def _atomic_csv(path: Path, columns: list[str], rows: list[dict]) -> None:
+    """Atomic report export, no dependency on Pandas."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".tmp_", suffix=".csv", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(rows)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _provenance(args: argparse.Namespace, *, model_type: str,
+                reference_report: Path | None = None) -> dict:
+    code_names = ("aggregators.py", "models.py", "prediction.py",
+                  "minibatch.py", "metrics.py", "supervised_train.py")
+    code_root = Path(__file__).resolve().parent
+    data_manifest = args.data_root / "conversion_manifest.json"
+    # Hash only TRAIN+VALIDATION inputs, NEVER the held-out test files.
+    source_names = ("inference-G.json", "inference-id_map.json",
+                    "inference-feats.npy", "positive_edges.edg", "metadata.json")
+    data_sha256 = {
+        period: {
+            name: _sha256(args.data_root / "transitions" / period / name)
+            for name in source_names
+        }
+        for period in (*TRAIN_TRANSITIONS, VALIDATION_TRANSITION)
+    }
+    return {
+        "schema_version": 1,
+        "model_type": model_type,
+        "command": "python -m graphsage.supervised_train",
+        "cli_arguments": {k: str(v) if isinstance(v, Path) else v
+                          for k, v in vars(args).items()},
+        "environment": {
+            "python": sys.version.split()[0],
+            "os": platform.platform(),
+            "pytorch": torch.__version__,
+            "numpy": np.__version__,
+            "cuda_runtime": torch.version.cuda,
+            "device_name": torch.cuda.get_device_name(0) if str(args.device) == "cuda" and torch.cuda.is_available() else str(args.device),
+            "determinism_note": "Seed fissato; calcolo CUDA non garantito bitwise-deterministico",
+        },
+        "code_sha256": {name: _sha256(code_root / name) for name in code_names},
+        "training_and_validation_data_sha256": data_sha256,
+        "conversion_manifest_sha256": _sha256(data_manifest) if data_manifest.is_file() else None,
+        "comparison_reference_report_sha256": (
+            _sha256(reference_report) if reference_report is not None else None
+        ),
+        "no_test_labels_read": bool(args.validation_only),
+    }
+
+
+def _validate_reference_report(path: Path, args: argparse.Namespace) -> dict:
+    """Require matching sampled validation protocol before making comparison."""
+    if args.model_type != "features_only" or not args.validation_only:
+        raise ValueError("--compare-report richiede --model-type features_only --validation-only")
+    ref = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(ref, dict) or ref.get("test") is not None:
+        raise ValueError("Il report di riferimento non deve contenere risultati test")
+    protocol = ref.get("protocol", {})
+    if protocol.get("validation") != VALIDATION_TRANSITION or protocol.get("training") != list(TRAIN_TRANSITIONS):
+        raise ValueError("Il report non ha gli stessi split temporali")
+    if protocol.get("test_usage") != "never evaluated (validation-only)":
+        raise ValueError("Il report di riferimento non e' validation-only")
+    params = ref.get("hyperparameters", {})
+    expected = {
+        "seed": args.seed,
+        "negatives_per_positive": args.negatives_per_positive,
+        "train_max_positives": args.train_max_positives,
+        "validation_max_positives": args.validation_max_positives,
+        "hidden_dim": args.hidden_dim,
+        "embedding_dim": args.embedding_dim,
+        "decoder_hidden_dim": args.decoder_hidden_dim,
+        "dropout": args.dropout,
+        "batch_size": args.batch_size,
+        "lr": args.lr,
+        "weight_decay": args.weight_decay,
+        "clip_grad": args.clip_grad,
+    }
+    # epochs_max and patience are TRAINING BUDGET, not validation protocol.
+    # Each architecture can need a different time to converge; requiring
+    # identical values would reject legitimate comparisons. Both are still
+    # recorded below in the comparison report for full transparency.
+    differences = {name: (params.get(name), value) for name, value in expected.items()
+                   if params.get(name) != value}
+    if differences:
+        raise ValueError(f"Esperimenti non confrontabili: parametri discordanti: {differences}")
+    if not isinstance(ref.get("validation_best"), dict):
+        raise ValueError("Il report di riferimento manca di validation_best")
+    return ref
+
+
+def _comparison(ref: dict, baseline: dict) -> tuple[dict, list[str], list[dict]]:
+    """Report validation-only; negative deltas mean GraphSAGE performed better."""
+    fields = (
+        "roc_auc_sampled", "average_precision_sampled", "f1_sampled",
+        "precision_sampled", "recall_sampled", "sampled_map_mixed_sources",
+    )
+    rows = []
+    for key in fields:
+        graph = ref["validation_best"].get(key)
+        feat = baseline.get(key)
+        rows.append({
+            "metric": key,
+            "graphsage": graph,
+            "features_only": feat,
+            "delta_baseline_minus_graphsage": (
+                float(feat) - float(graph) if graph is not None and feat is not None else None
+            ),
+        })
+    return {
+        "scope": "validation sampled 1:k only; not candidate-complete ranking",
+        "selection": "each model at its own best validation epoch",
+        "interpretation": "negative delta = GraphSAGE higher metric",
+        "param_count_warning": "encoders differ in number of trainable parameters; same node feature source and directed decoder",
+        "models": {
+            "graphsage": {"best_epoch": ref["best_epoch"]},
+            "features_only": {"best_epoch": None},
+        },
+        "metrics": rows,
+    }, list(rows[0]), rows
+
+
 def _self_test() -> None:
     from .models import GraphBundle
     from .minibatch import TransitionPairs
@@ -298,7 +444,22 @@ def _self_test() -> None:
                            threshold=best_f1_threshold(samples.labels.numpy(), scores),
                            source_indices=samples.pairs[:,0].numpy())
     assert 0 <= ev.roc_auc <= 1 and 0 <= ev.f1 <= 1
-    print("[OK] Self-test training: scaler train-only, backward a chunk, forward, gradienti, metriche")
+    baseline_ctx = prepare_context(data, scaler, device, "inout", model_type="features_only")
+    assert baseline_ctx.neighborhoods is None
+    baseline = FeatureOnlyLinkPredictor(input_dim=2, hidden_dim=8,
+                                        embedding_dim=6, decoder_hidden_dim=9,
+                                        dropout=0.0)
+    baseline_opt = torch.optim.AdamW(baseline.parameters(), lr=1e-3)
+    old = baseline.encoder.layer1.weight.detach().clone()
+    baseline_loss = train_one_context(baseline, baseline_opt, baseline_ctx, samples,
+                                       batch_size=3, seed=1, clip_grad=1.0)
+    assert np.isfinite(baseline_loss) and not torch.equal(old, baseline.encoder.layer1.weight)
+    baseline_scores = predict_probabilities(baseline, baseline_ctx, samples, batch_size=4)
+    assert baseline_scores.shape == scores.shape and np.isfinite(baseline_scores).all()
+    # Identical negative-sampling seed means identical positives/negatives.
+    again = _sample(data, k=1, seed=7)
+    assert torch.equal(again.pairs, samples.pairs) and torch.equal(again.labels, samples.labels)
+    print("[OK] Self-test training: GraphSAGE + baseline senza adiacenze, gradienti e campioni riproducibili")
 
 
 def run(args: argparse.Namespace) -> None:
@@ -329,34 +490,55 @@ def run(args: argparse.Namespace) -> None:
         print("[SMOKE TEST] 1 epoca, fino a 64 positivi di training + 64 validation, "
               "nessun test finale, nessun checkpoint salvato")
 
+    if args.compare_report is not None and (args.smoke_test or args.self_test or args.dry_run):
+        raise ValueError("--compare-report utilizzabile solo nel training validation-only")
+    comparison_ref = (_validate_reference_report(args.compare_report, args)
+                      if args.compare_report is not None else None)
+    checkpoint_name = ("graphsage_mean_temporal.pt" if args.model_type == "graphsage"
+                       else "features_only_temporal.pt")
     if any(dim < 1 for dim in (args.hidden_dim, args.embedding_dim, args.decoder_hidden_dim)):
         raise ValueError("Le dimensioni del modello devono essere >= 1")
     if not args.smoke_test and not args.overwrite:
-        for path in (args.output_dir / "graphsage_mean_temporal.pt", args.output_dir / "metrics.json"):
+        for path in (args.output_dir / checkpoint_name, args.output_dir / "metrics.json",
+                     args.output_dir / "history.csv", args.output_dir / "run_manifest.json",
+                     args.output_dir / "comparison_validation.json",
+                     args.output_dir / "comparison_validation.csv"):
             if path.exists():
                 raise FileExistsError(f"Output gia' presente: {path}. Usare --output-dir diverso oppure --overwrite")
     fix_seeds(args.seed)
     device = resolve_device(args.device)
-    print(f"[INFO] Device: {device}; seed={args.seed}; direzione={args.direction}")
+    print(f"[INFO] Device: {device}; seed={args.seed}; modello={args.model_type}; "
+          f"direzione={args.direction if args.model_type == 'graphsage' else 'N/A (nessuna adiacenza)'}")
     training_names = TRAIN_TRANSITIONS[:1] if args.smoke_test else TRAIN_TRANSITIONS
     training_data = [_read(name, args.data_root) for name in training_names]
     validation_data = _read(VALIDATION_TRANSITION, args.data_root)
     # The TEST transition is intentionally NOT loaded before model selection.
     scaler = FeatureScaler.fit(training_data)
     print(f"[OK] Standardizzazione: {scaler.examples:,} righe di feature SOLO training")
-    train_contexts = [prepare_context(data, scaler, device, args.direction)
+    train_contexts = [prepare_context(data, scaler, device, args.direction, model_type=args.model_type)
                       for data in training_data]
-    validation_context = prepare_context(validation_data, scaler, device, args.direction)
+    validation_context = prepare_context(validation_data, scaler, device, args.direction,
+                                         model_type=args.model_type)
     validation_samples = _sample(
         validation_data, k=args.negatives_per_positive,
         seed=args.seed + 222222,
         max_positives=64 if args.smoke_test else args.validation_max_positives,
     )
-    model = DirectedGraphSAGELinkPredictor(
-        input_dim=768, hidden_dim=args.hidden_dim, embedding_dim=args.embedding_dim,
-        decoder_hidden_dim=args.decoder_hidden_dim, direction=args.direction,
-        dropout=args.dropout,
-    ).to(device)
+    if args.model_type == "graphsage":
+        model = DirectedGraphSAGELinkPredictor(
+            input_dim=768, hidden_dim=args.hidden_dim, embedding_dim=args.embedding_dim,
+            decoder_hidden_dim=args.decoder_hidden_dim, direction=args.direction,
+            dropout=args.dropout,
+        ).to(device)
+    else:
+        model = FeatureOnlyLinkPredictor(
+            input_dim=768, hidden_dim=args.hidden_dim, embedding_dim=args.embedding_dim,
+            decoder_hidden_dim=args.decoder_hidden_dim, dropout=args.dropout,
+        ).to(device)
+    encoder_parameters = sum(p.numel() for p in model.encoder.parameters())
+    decoder_parameters = sum(p.numel() for p in model.decoder.parameters())
+    print(f"[INFO] Parametri addestrabili: encoder={encoder_parameters:,}, "
+          f"decoder={decoder_parameters:,}, totale={encoder_parameters + decoder_parameters:,}")
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr,
                                   weight_decay=args.weight_decay)
     best_auc = -1.0
@@ -418,7 +600,8 @@ def run(args: argparse.Namespace) -> None:
     else:
         # Only now open test data and labels, after best epoch/threshold were fixed.
         test_data = _read(TEST_TRANSITION, args.data_root)
-        test_context = prepare_context(test_data, scaler, device, args.direction)
+        test_context = prepare_context(test_data, scaler, device, args.direction,
+                                       model_type=args.model_type)
         test_samples = _sample(test_data, k=args.negatives_per_positive,
                                seed=args.seed + 333333)
         test_scores = predict_probabilities(model, test_context, test_samples,
@@ -434,6 +617,7 @@ def run(args: argparse.Namespace) -> None:
               "rappresentano il ranking sull'intero spazio candidato")
 
     checkpoint = {
+        "model_type": args.model_type,
         "model_state_dict": best_state,
         "normalizer_mean": scaler.mean,
         "normalizer_std": scaler.std,
@@ -442,7 +626,9 @@ def run(args: argparse.Namespace) -> None:
             "input_dim": 768, "hidden_dim": args.hidden_dim,
             "embedding_dim": args.embedding_dim,
             "decoder_hidden_dim": args.decoder_hidden_dim,
-            "direction": args.direction, "dropout": args.dropout,
+            "direction": args.direction if args.model_type == "graphsage" else None,
+            "dropout": args.dropout,
+            "model_type": args.model_type,
         },
         "training_transitions": list(TRAIN_TRANSITIONS),
         "validation_transition": VALIDATION_TRANSITION,
@@ -452,6 +638,13 @@ def run(args: argparse.Namespace) -> None:
         "seed": args.seed,
     }
     report = {
+        "schema_version": 2,
+        "model_type": args.model_type,
+        "parameter_counts": {
+            "encoder": encoder_parameters,
+            "decoder": decoder_parameters,
+            "total": encoder_parameters + decoder_parameters,
+        },
         "protocol": {
             "training": list(TRAIN_TRANSITIONS),
             "validation": VALIDATION_TRANSITION,
@@ -462,6 +655,10 @@ def run(args: argparse.Namespace) -> None:
             "test_usage": "never evaluated (validation-only)" if args.validation_only else "single evaluation after model selection",
             "timestamp_warning": "archi osservati in snapshot, non timestamp reali di creazione",
             "no_future_edges_in_aggregation": True,
+            "uses_graph_edges_for_encoding": args.model_type == "graphsage",
+            "feature_source": "DistilBERT post mean -> user mean, 768 dimensions",
+            "feature_access": "arrival snapshot user posts; graph context from previous snapshot only",
+            "baseline_caveat": "same decoder, dimensions and sampling but fewer encoder parameters" if args.model_type == "features_only" else None,
             "metrics_scope": "sampled candidates only, NOT candidate-complete MAP",
         },
         "hyperparameters": {
@@ -472,7 +669,9 @@ def run(args: argparse.Namespace) -> None:
             "train_max_positives": args.train_max_positives,
             "validation_max_positives": args.validation_max_positives,
             "validation_only": args.validation_only,
-            "direction": args.direction, "hidden_dim": args.hidden_dim,
+            "model_type": args.model_type,
+            "direction": args.direction if args.model_type == "graphsage" else None,
+            "hidden_dim": args.hidden_dim,
             "embedding_dim": args.embedding_dim, "decoder_hidden_dim": args.decoder_hidden_dim,
             "dropout": args.dropout, "seed": args.seed,
         },
@@ -481,10 +680,59 @@ def run(args: argparse.Namespace) -> None:
         "test": None if test_report is None else test_report.as_dict(),
         "history": history,
     }
-    _atomic_save(args.output_dir / "graphsage_mean_temporal.pt", checkpoint)
+    _atomic_save(args.output_dir / checkpoint_name, checkpoint)
     _atomic_json(args.output_dir / "metrics.json", report)
-    print(f"[SALVATO] {args.output_dir / 'graphsage_mean_temporal.pt'}")
-    print(f"[SALVATO] {args.output_dir / 'metrics.json'}")
+    history_columns = ["epoch", "train_loss_mean_over_transitions",
+                       "roc_auc_sampled", "average_precision_sampled",
+                       "precision_sampled", "recall_sampled", "f1_sampled",
+                       "threshold_from_validation", "sampled_map_mixed_sources"]
+    history_rows = [dict(epoch=h["epoch"],
+                         train_loss_mean_over_transitions=h["train_loss_mean_over_transitions"],
+                         **{key: h["val"].get(key) for key in history_columns[2:]})
+                    for h in history]
+    _atomic_csv(args.output_dir / "history.csv", history_columns, history_rows)
+    if comparison_ref is not None:
+        comparison_doc, columns, rows = _comparison(comparison_ref, best_val_report.as_dict())
+        comparison_doc["models"]["features_only"]["best_epoch"] = best_epoch
+        comparison_doc["training_budget"] = {
+            "graphsage": {
+                "epochs_max": comparison_ref["hyperparameters"].get("epochs_max"),
+                "patience": comparison_ref["hyperparameters"].get("patience"),
+            },
+            "features_only": {
+                "epochs_max": args.epochs,
+                "patience": args.patience,
+            },
+            "note": (
+                "Training budget can differ by architecture; same training/validation "
+                "splits, sampling protocol, and shared optimization parameters are "
+                "required. Checkpoints selected independently by validation AUC."
+            ),
+        }
+        comparison_doc["parameter_counts"] = {
+            "features_only": report["parameter_counts"],
+            "graphsage": None,  # legacy metrics.json does not record parameter counts
+        }
+        _atomic_json(args.output_dir / "comparison_validation.json", comparison_doc)
+        _atomic_csv(args.output_dir / "comparison_validation.csv", columns, rows)
+        auc_difference = (best_val_report.roc_auc -
+                          comparison_ref["validation_best"]["roc_auc_sampled"])
+        print(f"[CONFRONTO] AUC baseline - GraphSAGE = {auc_difference:+.4f} "
+              "(validation campionata)")
+    output_names = [checkpoint_name, "metrics.json", "history.csv"]
+    if comparison_ref is not None:
+        output_names.extend(("comparison_validation.csv", "comparison_validation.json"))
+    provenance = _provenance(args, model_type=args.model_type,
+                             reference_report=args.compare_report)
+    provenance["outputs_sha256"] = {
+        name: _sha256(args.output_dir / name) for name in output_names
+    }
+    _atomic_json(args.output_dir / "run_manifest.json", provenance)
+    for name in (checkpoint_name, "metrics.json", "history.csv", "run_manifest.json"):
+        print(f"[SALVATO] {args.output_dir / name}")
+    if comparison_ref is not None:
+        print(f"[SALVATO] {args.output_dir / 'comparison_validation.csv'}")
+        print(f"[SALVATO] {args.output_dir / 'comparison_validation.json'}")
     if args.validation_only:
         print("[COMPLETATO] Training esplorativo terminato: validation e checkpoint salvati; TEST NON LETTO")
     else:
@@ -494,6 +742,10 @@ def run(args: argparse.Namespace) -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    p.add_argument("--model-type", choices=("graphsage", "features_only"), default="graphsage",
+                   help="GraphSAGE strutturale oppure baseline solo feature testuali")
+    p.add_argument("--compare-report", type=Path, default=None,
+                   help="metrics.json validation-only di GraphSAGE per confronto fair")
     p.add_argument("--self-test", action="store_true", help="Test unitario senza dati reali")
     p.add_argument("--dry-run", action="store_true", help="Controlla lo split da metadata.json; no training")
     p.add_argument("--smoke-test", action="store_true", help="Una epoca piccola, senza test e salvataggio")

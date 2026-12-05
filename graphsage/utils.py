@@ -1,104 +1,201 @@
-from __future__ import print_function
+"""Utility riproducibili per analisi delle reti generate da link prediction.
+
+ADATTAMENTO PyTorch/NetworkX 3.x: il vecchio utils.py (TF1/NetworkX 1.11)
+e' conservato in graphsage_legacy/. Questo modulo NON usa label di test.
+
+Convenzioni: grafo originale diretto, proiezione semplice non orientata per
+clustering, modularity e cammini. Shortest path STIMATO via BFS campionata
+nella maggiore componente connessa della proiezione, mai scambiato per esatto.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+from pathlib import Path
+from typing import Iterable
 
 import numpy as np
-import random
-import json
-import sys
-import os
 
-import networkx as nx
-from networkx.readwrite import json_graph
-version_info = list(map(int, nx.__version__.split('.')))
-major = version_info[0]
-minor = version_info[1]
-assert (major <= 1) and (minor <= 11), "networkx major version > 1.11"
 
-WALK_LEN=5
-N_WALKS=50
+def sha256(path: str | Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
 
-def load_data(prefix, normalize=True, load_walks=False):
-    G_data = json.load(open(prefix + "-G.json"))
-    G = json_graph.node_link_graph(G_data)
-    if isinstance(G.nodes()[0], int):
-        conversion = lambda n : int(n)
-    else:
-        conversion = lambda n : n
 
-    if os.path.exists(prefix + "-feats.npy"):
-        feats = np.load(prefix + "-feats.npy")
-    else:
-        print("No features present.. Only identity features will be used.")
-        feats = None
-    id_map = json.load(open(prefix + "-id_map.json"))
-    id_map = {conversion(k):int(v) for k,v in id_map.items()}
-    walks = []
-    class_map = json.load(open(prefix + "-class_map.json"))
-    if isinstance(list(class_map.values())[0], list):
-        lab_conversion = lambda n : n
-    else:
-        lab_conversion = lambda n : int(n)
+def write_json(path: str | Path, document: dict) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('w', encoding='utf-8') as f:
+        json.dump(document, f, ensure_ascii=False, indent=2, allow_nan=False)
 
-    class_map = {conversion(k):lab_conversion(v) for k,v in class_map.items()}
 
-    ## Remove all nodes that do not have val/test annotations
-    ## (necessary because of networkx weirdness with the Reddit data)
-    broken_count = 0
-    for node in G.nodes():
-        if not 'val' in G.node[node] or not 'test' in G.node[node]:
-            G.remove_node(node)
-            broken_count += 1
-    print("Removed {:d} nodes that lacked proper annotations due to networkx versioning issues".format(broken_count))
+def write_csv(path: str | Path, rows: list[dict], columns: list[str]) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('w', encoding='utf-8-sig', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=columns, extrasaction='ignore')
+        writer.writeheader()
+        writer.writerows(rows)
 
-    ## Make sure the graph has edge train_removed annotations
-    ## (some datasets might already have this..)
-    print("Loaded data.. now preprocessing..")
-    for edge in G.edges():
-        if (G.node[edge[0]]['val'] or G.node[edge[1]]['val'] or
-            G.node[edge[0]]['test'] or G.node[edge[1]]['test']):
-            G[edge[0]][edge[1]]['train_removed'] = True
-        else:
-            G[edge[0]][edge[1]]['train_removed'] = False
 
-    if normalize and not feats is None:
-        from sklearn.preprocessing import StandardScaler
-        train_ids = np.array([id_map[n] for n in G.nodes() if not G.node[n]['val'] and not G.node[n]['test']])
-        train_feats = feats[train_ids]
-        scaler = StandardScaler()
-        scaler.fit(train_feats)
-        feats = scaler.transform(feats)
-    
-    if load_walks:
-        with open(prefix + "-walks.txt") as fp:
-            for line in fp:
-                walks.append(map(conversion, line.split()))
+def directed_network_properties(n: int, edges: Iterable[tuple[int, int]], *,
+                                path_sources: int = 32, seed: int = 42) -> dict:
+    """Topologia di un grafo diretto, convenzioni esplicite e scalabili.
 
-    return G, feats, id_map, walks, class_map
+    Louvain/average clustering sulla proiezione non orientata, includendo tutti
+    i nodi (anche isolati). Cammini minimi: BFS da fonti uniformi nella LCC,
+    mediando la distanza verso *tutti* gli altri nodi della LCC; stima, non
+    media esatta sull'intero grafo disconnesso.
+    """
+    try:
+        import networkx as nx
+    except ImportError as exc:
+        raise RuntimeError('Per topologia: pip install networkx>=3.2') from exc
+    if n < 1 or path_sources < 1:
+        raise ValueError('Nodi e numero BFS devono essere positivi')
+    g = nx.DiGraph()
+    g.add_nodes_from(range(n))
+    g.add_edges_from((int(a), int(b)) for a, b in edges)
+    if nx.number_of_selfloops(g):
+        raise ValueError('Self-loop non ammessi')
+    u = g.to_undirected(as_view=False)
+    components = nx.connected_components(u)
+    largest = max(components, key=len)
+    largest_sorted = np.array(sorted(largest), dtype=np.int64)
+    rng = np.random.default_rng(seed)
+    samples = np.sort(rng.choice(largest_sorted,
+                                 size=min(path_sources, len(largest_sorted)),
+                                 replace=False))
+    lcc_view = u.subgraph(largest)
+    source_means = []
+    for src in samples:
+        d = nx.single_source_shortest_path_length(lcc_view, int(src))
+        if len(d) != len(largest):
+            raise AssertionError('La componente non risulta connessa')
+        source_means.append(sum(d.values()) / (len(largest) - 1) if len(largest) > 1 else 0.0)
 
-def run_random_walks(G, nodes, num_walks=N_WALKS):
-    pairs = []
-    for count, node in enumerate(nodes):
-        if G.degree(node) == 0:
-            continue
-        for i in range(num_walks):
-            curr_node = node
-            for j in range(WALK_LEN):
-                next_node = random.choice(G.neighbors(curr_node))
-                # self co-occurrences are useless
-                if curr_node != node:
-                    pairs.append((node,curr_node))
-                curr_node = next_node
-        if count % 1000 == 0:
-            print("Done walks for", count, "nodes")
-    return pairs
+    communities = nx.community.louvain_communities(u, seed=seed, resolution=1.0)
+    modularity = nx.community.modularity(u, communities) if u.number_of_edges() else 0.0
+    e = g.number_of_edges()
+    result = {
+        'nodes': n, 'directed_edges': e, 'undirected_edges': u.number_of_edges(),
+        'mean_in_degree': e/n, 'mean_out_degree': e/n,
+        'mean_total_degree': 2*e/n,
+        'isolated_nodes_undirected': nx.number_of_isolates(u),
+        'largest_weak_component_nodes': len(largest),
+        'avg_shortest_path_estimate_on_undirected_lcc': float(np.mean(source_means)),
+        'shortest_path_sampled_sources': len(source_means),
+        'shortest_path_source_mean_std': float(np.std(source_means, ddof=1)) if len(source_means)>1 else 0.0,
+        'shortest_path_is_exact': len(source_means) == len(largest),
+        'modularity_louvain_undirected': float(modularity),
+        'louvain_communities': len(communities),
+        'avg_clustering_undirected': float(nx.average_clustering(u)),
+        'seed': seed,
+        'graph_projection': 'simple undirected, reciprocal arcs collapsed',
+        'shortest_path_method': 'BFS sources uniform sampled from largest weak component; not full directed APSP',
+    }
+    return result
 
-if __name__ == "__main__":
-    """ Run random walks """
-    graph_file = sys.argv[1]
-    out_file = sys.argv[2]
-    G_data = json.load(open(graph_file))
-    G = json_graph.node_link_graph(G_data)
-    nodes = [n for n in G.nodes() if not G.node[n]["val"] and not G.node[n]["test"]]
-    G = G.subgraph(nodes)
-    pairs = run_random_walks(G, nodes)
-    with open(out_file, "w") as fp:
-        fp.write("\n".join([str(p[0]) + "\t" + str(p[1]) for p in pairs]))
+
+def prediction_figure(rows: list[dict], path: str | Path, *, title: str,
+                      seed: int = 42, limit: int = 16) -> None:
+    """Grafo DEMO di link predetti, non simulazione integrale della rete.
+
+    False = NON OSSERVATO nel periodo di validation, non errore certo eterno.
+    Etichette anonime derivate dagli indici del bundle, non ID originali.
+    """
+    try:
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+        import networkx as nx
+        from matplotlib.lines import Line2D
+    except ImportError as exc:
+        raise RuntimeError('Per grafici: pip install matplotlib networkx>=3.2') from exc
+    rows = rows[:limit]
+    if not rows:
+        return
+    g = nx.DiGraph()
+    node_is_new = {}
+    for r in rows:
+        u, v = int(r['source_index']), int(r['target_index'])
+        g.add_edge(u, v, positive=bool(r['observed_in_validation']), score=float(r['score']))
+        node_is_new[u] = bool(r['source_new'])
+        node_is_new[v] = bool(r['target_new'])
+    nodes = list(g.nodes())
+    aliases = {node: f'U{i+1:02d}' for i, node in enumerate(nodes)}
+    pos = nx.spring_layout(g, seed=seed, k=1.0 / max(1, np.sqrt(len(nodes))), iterations=100)
+    fig, ax = plt.subplots(figsize=(11, 7))
+    nx.draw_networkx_nodes(g, pos, ax=ax, nodelist=nodes, node_size=600,
+                           node_color=['#ea9e45' if node_is_new[v] else '#477cba' for v in nodes],
+                           edgecolors='#ffffff', linewidths=1.3)
+    nx.draw_networkx_labels(g, pos, labels=aliases, ax=ax, font_size=8, font_color='white')
+    correct = [(u, v) for u, v, d in g.edges(data=True) if d['positive']]
+    unknown = [(u, v) for u, v, d in g.edges(data=True) if not d['positive']]
+    for edgelist, color in [(correct,'#287d52'), (unknown, '#c46552')]:
+        if edgelist:
+            nx.draw_networkx_edges(g, pos, ax=ax, edgelist=edgelist,
+                                   edge_color=color, arrows=True, arrowsize=18,
+                                   node_size=600, width=1.8, alpha=.85,
+                                   connectionstyle='arc3,rad=0.07')
+    ax.set_title(title + '\nEsempio top-score: frecce = direzione prevista, non intera rete', fontsize=12)
+    ax.legend(handles=[
+        Line2D([0],[0], marker='o', color='w', markerfacecolor='#ea9e45', markersize=11, label='Nuovo utente'),
+        Line2D([0],[0], marker='o', color='w', markerfacecolor='#477cba', markersize=11, label='Utente storico'),
+        Line2D([0],[0], color='#287d52', linewidth=2, label='Arco osservato nel periodo'),
+        Line2D([0],[0], color='#c46552', linewidth=2, label='Arco non osservato nel periodo'),
+    ], loc='lower center', bbox_to_anchor=(0.5,-0.05), ncol=2, frameon=False, fontsize=9)
+    ax.axis('off')
+    fig.tight_layout()
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=160, bbox_inches='tight')
+    plt.close(fig)
+
+
+def top_scores_figure(rows: list[dict], path: str | Path, *, title: str, limit: int = 20) -> None:
+    try:
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import Patch
+    except ImportError as exc:
+        raise RuntimeError('Per grafici: pip install matplotlib') from exc
+    data = list(rows[:limit])[::-1]
+    if not data:
+        return
+    fig, ax = plt.subplots(figsize=(10, max(4.5, len(data)*.28+.9)))
+    y = np.arange(len(data))
+    ax.barh(y, [r['score'] for r in data],
+            color=['#287d52' if r['observed_in_validation'] else '#c46552' for r in data])
+    ax.set_yticks(y, [f"#{r['rank_global']} {r['category']}" for r in data], fontsize=8)
+    ax.set_xlabel('Score sigmoid (NON calibrato come probabilita reale)')
+    ax.set_xlim(0, 1)
+    ax.set_title(title)
+    ax.legend(handles=[Patch(color='#287d52', label='Osservato'),
+                       Patch(color='#c46552', label='Non osservato')], loc='lower right')
+    fig.tight_layout()
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=160, bbox_inches='tight')
+    plt.close(fig)
+
+
+def _self_test() -> None:
+    g = [(0,1),(1,2),(2,0),(2,3)]
+    r = directed_network_properties(5,g,path_sources=5,seed=8)
+    assert r['nodes'] == 5 and r['directed_edges'] == 4
+    assert r['isolated_nodes_undirected'] == 1
+    assert abs(r['mean_total_degree'] - 1.6) < 1e-10
+    assert abs(r['avg_shortest_path_estimate_on_undirected_lcc'] - 4/3) < 1e-9
+    assert r['shortest_path_is_exact']
+    print('[OK] Topologia: gradi, cammini su LCC, modularita, clustering')
+
+
+if __name__ == '__main__':
+    _self_test()

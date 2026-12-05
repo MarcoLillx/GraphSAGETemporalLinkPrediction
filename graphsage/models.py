@@ -94,6 +94,63 @@ class DirectedGraphSAGELinkPredictor(nn.Module):
         return self.score_logits(self.encode(x, neighborhoods), pairs)
 
 
+class FeatureOnlyMLPEncoder(nn.Module):
+    """Two self-feature MLP layers: DistilBERT-only ablation of GraphSAGE.
+
+    This is NOT a GraphSAGE mean aggregator. It takes NO messages from edges,
+    and preserves the 2-layer output dimensions, ReLU, dropout and L2
+    normalization used by GraphSAGE. Parameter counts are *not* matched.
+    """
+
+    def __init__(self, input_dim: int = 768, hidden_dim: int = 128,
+                 output_dim: int = 128, *, dropout: float = 0.1) -> None:
+        super().__init__()
+        if min(input_dim, hidden_dim, output_dim) < 1:
+            raise ValueError("Le dimensioni devono essere positive")
+        if not 0 <= dropout < 1:
+            raise ValueError("dropout deve essere in [0,1)")
+        self.dropout = nn.Dropout(dropout)
+        self.layer1 = nn.Linear(input_dim, hidden_dim)
+        self.layer2 = nn.Linear(hidden_dim, output_dim)
+        for layer in (self.layer1, self.layer2):
+            nn.init.xavier_uniform_(layer.weight)
+            nn.init.zeros_(layer.bias)
+
+    def forward(self, x: Tensor) -> Tensor:
+        if x.ndim != 2 or x.shape[1] != self.layer1.in_features:
+            raise ValueError("Feature iniziali con dimensione inattesa")
+        h1 = F.normalize(F.relu(self.layer1(self.dropout(x))), p=2, dim=-1)
+        return F.normalize(F.relu(self.layer2(self.dropout(h1))), p=2, dim=-1)
+
+
+class FeatureOnlyLinkPredictor(nn.Module):
+    """DistilBERT user features -> 2-layer MLP -> SAME directed pair decoder.
+
+    The second argument of `encode` is intentionally ignored so the very
+    same temporal training/evaluation pipeline can be reused. It must be
+    None: this is asserted to prevent accidental graph dependence.
+    """
+
+    def __init__(self, input_dim: int = 768, hidden_dim: int = 128,
+                 embedding_dim: int = 128, decoder_hidden_dim: int = 128,
+                 *, dropout: float = 0.1) -> None:
+        super().__init__()
+        self.encoder = FeatureOnlyMLPEncoder(input_dim, hidden_dim,
+                                              embedding_dim, dropout=dropout)
+        self.decoder = DirectedMLPDecoder(embedding_dim, decoder_hidden_dim, dropout)
+
+    def encode(self, x: Tensor, neighborhoods: None = None) -> Tensor:
+        if neighborhoods is not None:
+            raise ValueError("La baseline feature-only non accetta adiacenze")
+        return self.encoder(x)
+
+    def score_logits(self, z: Tensor, pairs: Tensor) -> Tensor:
+        return self.decoder(z, pairs)
+
+    def forward(self, x: Tensor, neighborhoods: None, pairs: Tensor) -> Tensor:
+        return self.score_logits(self.encode(x, neighborhoods), pairs)
+
+
 @dataclass
 class GraphBundle:
     """Minimal loader output for the converter's graph/inference bundles."""
@@ -227,7 +284,27 @@ def _test_small_graph() -> None:
     # Incoming/outgoing operators cannot be swapped unnoticed.
     inverted = build_mean_neighborhoods(edge_index.flip(0), 5, direction="inout")
     assert not torch.allclose(inout.aggregate(x)[0], inverted.aggregate(x)[0])
-    print("[OK] Self-test: medie entranti/uscenti, isolati, reciproci, decoder, gradienti")
+    baseline = FeatureOnlyLinkPredictor(
+        input_dim=4, hidden_dim=8, embedding_dim=6,
+        decoder_hidden_dim=10, dropout=0.0,
+    ).eval()
+    b_logits = baseline(x, None, pairs)
+    assert b_logits.shape == (4,) and bool(torch.isfinite(b_logits).all())
+    # The feature-only encoder cannot access neighborhoods; reversal changes nothing.
+    assert torch.allclose(baseline.encode(x, None), baseline.encoder(x))
+    try:
+        baseline.encode(x, inout)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("La baseline non deve accettare un grafo")
+    F.binary_cross_entropy_with_logits(
+        b_logits, torch.tensor([1., 0., 0., 1.])
+    ).backward()
+    assert baseline.encoder.layer1.weight.grad is not None
+    assert baseline.encoder.layer2.weight.grad is not None
+    assert baseline.decoder.mlp[0].weight.grad is not None
+    print("[OK] Self-test: GraphSAGE + baseline feature-only, direzione, isolati, decoder, gradienti")
 
 
 def _check_future_separation(bundle: GraphBundle) -> tuple[Tensor, int]:
