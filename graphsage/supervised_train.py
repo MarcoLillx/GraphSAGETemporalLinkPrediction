@@ -23,6 +23,10 @@ Metriche su negativi campionati = valutazione artificiale bilanciata.
 MAP candidate-complete, curve PR su popolazione e metriche topologiche saranno
 implementate in una fase successiva; non interpretarli come risultati finali.
 
+Ablazione GraphSAGE + prior: --model-type graphsage_popularity --rolling-stage 3.
+Il prior e' log1p(in-degree storico del target) calcolato separatamente
+per ogni transizione. Le label di arrivo non vengono usate per calcolarlo.
+
 Esempi:
   python -m graphsage.supervised_train --self-test
   python -m graphsage.supervised_train --dry-run
@@ -53,7 +57,8 @@ from torch.nn import functional as F
 from .aggregators import MeanNeighborhoods, build_mean_neighborhoods
 from .metrics import best_f1_threshold, binary_evaluation
 from .minibatch import SampledPairs, TransitionPairs, load_transition, sample_directed_negatives
-from .models import DirectedGraphSAGELinkPredictor, FeatureOnlyLinkPredictor, PROJECT_ROOT
+from .models import (DirectedGraphSAGELinkPredictor, FeatureOnlyLinkPredictor,
+                     historical_target_popularity, PROJECT_ROOT)
 
 TRAIN_TRANSITIONS = (
     "2016-2021__to__2022",
@@ -110,6 +115,7 @@ class RuntimeContext:
     data: TransitionPairs
     features: Tensor  # normalized, on device
     neighborhoods: MeanNeighborhoods | None
+    target_popularity: Tensor | None = None  # log1p historical in-degree, per transition
 
 
 def fix_seeds(seed: int) -> None:
@@ -140,13 +146,29 @@ def prepare_context(data: TransitionPairs, scaler: FeatureScaler,
     # Important for the ablation: do NOT construct or use any adjacency at all.
     if model_type == "features_only":
         neighborhoods = None
-    elif model_type == "graphsage":
+    elif model_type in ("graphsage", "graphsage_popularity"):
         neighborhoods = build_mean_neighborhoods(
             data.bundle.edge_index, data.bundle.num_nodes, direction=direction, device=device
         )
     else:
         raise ValueError(f"Tipo di modello sconosciuto: {model_type}")
-    return RuntimeContext(data, features, neighborhoods)
+    target_popularity = (historical_target_popularity(
+        data.bundle.edge_index, data.bundle.num_nodes, device=device,
+        new_node_mask=data.bundle.new_node_mask,
+    ) if model_type == "graphsage_popularity" else None)
+    return RuntimeContext(data, features, neighborhoods, target_popularity)
+
+
+def _score_context(model: nn.Module, embeddings: Tensor, pairs: Tensor,
+                   context: RuntimeContext) -> Tensor:
+    if getattr(model, "uses_target_popularity", False):
+        if context.target_popularity is None:
+            raise ValueError("Contesto senza prior di popolarita storica")
+        return model.score_logits(embeddings, pairs,
+                                  target_popularity=context.target_popularity)
+    if context.target_popularity is not None:
+        raise ValueError("Contesto di popolarita incompatibile con modello standard")
+    return model.score_logits(embeddings, pairs)
 
 
 def train_one_context(model: nn.Module,
@@ -177,7 +199,7 @@ def train_one_context(model: nn.Module,
         positions = torch.from_numpy(permutation[start:start+batch_size].copy())
         pairs = examples.pairs[positions].to(z.device)
         labels = examples.labels[positions].to(z.device)
-        logits = model.score_logits(z_for_decoder, pairs)
+        logits = _score_context(model, z_for_decoder, pairs, context)
         summed_loss = F.binary_cross_entropy_with_logits(logits, labels, reduction="sum")
         if not bool(torch.isfinite(summed_loss).item()):
             raise FloatingPointError("Loss non finita")
@@ -203,7 +225,7 @@ def predict_probabilities(model: nn.Module,
     for start in range(0, n, batch_size):
         end = min(start + batch_size, n)
         pairs = examples.pairs[start:end].to(z.device)
-        logits = model.score_logits(z, pairs)
+        logits = _score_context(model, z, pairs, context)
         scores[start:end] = logits.sigmoid().cpu().numpy()
     if not np.isfinite(scores).all():
         raise FloatingPointError("Score della validazione/test non finiti")
@@ -444,6 +466,43 @@ def _self_test() -> None:
                            threshold=best_f1_threshold(samples.labels.numpy(), scores),
                            source_indices=samples.pairs[:,0].numpy())
     assert 0 <= ev.roc_auc <= 1 and 0 <= ev.f1 <= 1
+    # A popularity prior must be entirely determined by the historical edge_index.
+    popularity_ctx = prepare_context(data, scaler, device, "inout",
+                                     model_type="graphsage_popularity")
+    assert torch.allclose(popularity_ctx.target_popularity,
+                          torch.tensor([0.0, float(np.log(2)), float(np.log(2)), 0, 0, 0]))
+    altered_labels = TransitionPairs(bundle,
+        torch.tensor([[0, 5], [3, 0]], dtype=torch.long), data.historical_edges,
+        {(0, 5), (3, 0)}, {})
+    altered_ctx = prepare_context(altered_labels, scaler, device, "inout",
+                                  model_type="graphsage_popularity")
+    assert torch.equal(popularity_ctx.target_popularity, altered_ctx.target_popularity)
+    # A future edge accidentally injected into the inference graph is rejected.
+    try:
+        historical_target_popularity(
+            torch.tensor([[0, 3], [3, 1]], dtype=torch.long), 6,
+            device=device, new_node_mask=bundle.new_node_mask)
+        raise AssertionError("Arco futuro nel grafo storico non rilevato")
+    except ValueError:
+        pass
+    popularity_net = DirectedGraphSAGELinkPredictor(
+        input_dim=2, hidden_dim=8, embedding_dim=6, decoder_hidden_dim=9,
+        dropout=0.0, use_target_popularity=True)
+    popularity_opt = torch.optim.AdamW(popularity_net.parameters(), lr=1e-3)
+    prior_loss = train_one_context(popularity_net, popularity_opt, popularity_ctx,
+                                   samples, batch_size=3, seed=1, clip_grad=1.0)
+    assert np.isfinite(prior_loss)
+    prior_scores = predict_probabilities(popularity_net, popularity_ctx, samples, batch_size=4)
+    assert prior_scores.shape == scores.shape and np.isfinite(prior_scores).all()
+    try:
+        popularity_net.score_logits(torch.rand(6, 6), torch.tensor([[0, 1]]))
+        raise AssertionError("Prior mancante non rilevato")
+    except ValueError:
+        pass
+    # Decoder standard state dict remains exactly compatible with old checkpoints.
+    assert "decoder.mlp.0.weight" in net.state_dict()
+    assert net.decoder.mlp[0].in_features == 4 * 6
+    assert popularity_net.decoder.mlp[0].in_features == 4 * 6 + 1
     baseline_ctx = prepare_context(data, scaler, device, "inout", model_type="features_only")
     assert baseline_ctx.neighborhoods is None
     baseline = FeatureOnlyLinkPredictor(input_dim=2, hidden_dim=8,
@@ -467,6 +526,8 @@ def run(args: argparse.Namespace) -> None:
         _self_test()
         print("[COMPLETATO] Self-test senza dataset e senza scrittura di file")
         return
+    if args.model_type == "graphsage_popularity":
+        raise ValueError("graphsage_popularity richiede --rolling-stage (stage 3 per l'ablazione)")
     if args.dry_run:
         _summary_metadata(args.data_root)
         return
@@ -768,8 +829,10 @@ def _new_rolling_model(args: argparse.Namespace, device: torch.device) -> nn.Mod
     common = dict(input_dim=768, hidden_dim=args.hidden_dim,
                   embedding_dim=args.embedding_dim,
                   decoder_hidden_dim=args.decoder_hidden_dim, dropout=args.dropout)
-    if args.model_type == "graphsage":
-        return DirectedGraphSAGELinkPredictor(direction=args.direction, **common).to(device)
+    if args.model_type in ("graphsage", "graphsage_popularity"):
+        return DirectedGraphSAGELinkPredictor(
+            direction=args.direction, use_target_popularity=(args.model_type == "graphsage_popularity"),
+            **common).to(device)
     if args.model_type == "features_only":
         return FeatureOnlyLinkPredictor(**common).to(device)
     raise ValueError(f"Tipo di modello sconosciuto: {args.model_type}")
@@ -800,6 +863,8 @@ def _rolling_validate_flags(args: argparse.Namespace) -> None:
         raise ValueError("Dimensioni/dropout non validi")
     if args.negatives_per_positive < 1:
         raise ValueError("--negatives-per-positive deve essere >= 1")
+    if args.model_type not in ("graphsage", "features_only", "graphsage_popularity"):
+        raise ValueError("Tipo modello rolling sconosciuto")
     for name in ("train_max_positives", "validation_max_positives"):
         if getattr(args, name) is not None and getattr(args, name) < 1:
             raise ValueError(f"--{name.replace('_','-')} deve essere positivo")
@@ -828,7 +893,7 @@ def _rolling_hparams(args: argparse.Namespace) -> dict:
         "seed": args.seed, "negatives_per_positive": args.negatives_per_positive,
         "train_max_positives": args.train_max_positives,
         "validation_max_positives": args.validation_max_positives,
-        "model_type": args.model_type, "direction": args.direction if args.model_type == "graphsage" else None,
+        "model_type": args.model_type, "direction": args.direction if args.model_type.startswith("graphsage") else None,
         "hidden_dim": args.hidden_dim, "embedding_dim": args.embedding_dim,
         "decoder_hidden_dim": args.decoder_hidden_dim, "dropout": args.dropout,
         "batch_size": args.batch_size, "lr": args.lr,
@@ -1003,7 +1068,9 @@ def _rolling_train_stage(args: argparse.Namespace, stage: RollingStage,
     if best_state is None or best_epoch < 1:
         raise RuntimeError("Lo stage rolling non ha prodotto un checkpoint")
 
-    checkpoint_name = "graphsage_mean_temporal.pt" if args.model_type == "graphsage" else "features_only_temporal.pt"
+    checkpoint_name = {"graphsage": "graphsage_mean_temporal.pt",
+                       "graphsage_popularity": "graphsage_popularity_temporal.pt",
+                       "features_only": "features_only_temporal.pt"}[args.model_type]
     # Stages 1-3 can be used as validation checkpoints; final refit is intentionally
     # marked as NOT validation-only compatible to prevent validation reuse.
     checkpoint = {
@@ -1013,8 +1080,11 @@ def _rolling_train_stage(args: argparse.Namespace, stage: RollingStage,
         "model_config": {
             "input_dim": 768, "hidden_dim": args.hidden_dim, "embedding_dim": args.embedding_dim,
             "decoder_hidden_dim": args.decoder_hidden_dim,
-            "direction": args.direction if args.model_type == "graphsage" else None,
+            "direction": args.direction if args.model_type.startswith("graphsage") else None,
             "dropout": args.dropout, "model_type": args.model_type,
+            "use_target_popularity": args.model_type == "graphsage_popularity",
+            "target_popularity_definition": ("log1p(historical_target_indegree)"
+                 if args.model_type == "graphsage_popularity" else None),
         },
         "training_transitions": list(stage.training),
         "validation_transition": stage.validation,
@@ -1034,6 +1104,9 @@ def _rolling_train_stage(args: argparse.Namespace, stage: RollingStage,
             "reinitialized_model_and_optimizer": True,
             "scaler_fit_on_training_only": True,
             "no_future_edges_in_aggregation": True,
+            "decoder_popularity_feature": (
+                "log1p(target_indegree_from_transition_inference_graph_only)"
+                if args.model_type == "graphsage_popularity" else None),
             "negative_sampling": "directed stratified; balanced 1:k; excludes target positive edges",
             "early_stopping": "validation sampled AUC" if stage.validation else "none: fixed epoch refit",
             "warning": "validation AP/AUC/F1 on sampled negatives, NOT candidate-complete ranking",
@@ -1146,8 +1219,8 @@ def main() -> None:
                    help="Solo stage 1, un'epoca e 16 positivi, nessun file creato")
     p.add_argument("--rolling-dry-run", action="store_true",
                    help="Controllo solo metadata dei periodi autorizzati, nessun training")
-    p.add_argument("--model-type", choices=("graphsage", "features_only"), default="graphsage",
-                   help="GraphSAGE strutturale oppure baseline solo feature testuali")
+    p.add_argument("--model-type", choices=("graphsage", "features_only", "graphsage_popularity"), default="graphsage",
+                   help="GraphSAGE, baseline testuale o GraphSAGE con prior di popolarita storica (solo rolling)")
     p.add_argument("--compare-report", type=Path, default=None,
                    help="metrics.json validation-only di GraphSAGE per confronto fair")
     p.add_argument("--self-test", action="store_true", help="Test unitario senza dati reali")

@@ -76,22 +76,30 @@ class DirectedGraphSAGELinkPredictor(nn.Module):
         *,
         direction: Direction = "inout",
         dropout: float = 0.1,
+        use_target_popularity: bool = False,
     ) -> None:
         super().__init__()
+        self.uses_target_popularity = bool(use_target_popularity)
         self.encoder = GraphSAGEMeanEncoder(
             input_dim, hidden_dim, embedding_dim,
             direction=direction, dropout=dropout,
         )
-        self.decoder = DirectedMLPDecoder(embedding_dim, decoder_hidden_dim, dropout)
+        self.decoder = DirectedMLPDecoder(
+            embedding_dim, decoder_hidden_dim, dropout,
+            use_target_popularity=use_target_popularity,
+        )
 
     def encode(self, x: Tensor, neighborhoods: MeanNeighborhoods) -> Tensor:
         return self.encoder(x, neighborhoods)
 
-    def score_logits(self, z: Tensor, pairs: Tensor) -> Tensor:
-        return self.decoder(z, pairs)
+    def score_logits(self, z: Tensor, pairs: Tensor,
+                     *, target_popularity: Tensor | None = None) -> Tensor:
+        return self.decoder(z, pairs, target_popularity=target_popularity)
 
-    def forward(self, x: Tensor, neighborhoods: MeanNeighborhoods, pairs: Tensor) -> Tensor:
-        return self.score_logits(self.encode(x, neighborhoods), pairs)
+    def forward(self, x: Tensor, neighborhoods: MeanNeighborhoods, pairs: Tensor,
+                *, target_popularity: Tensor | None = None) -> Tensor:
+        return self.score_logits(self.encode(x, neighborhoods), pairs,
+                                 target_popularity=target_popularity)
 
 
 class FeatureOnlyMLPEncoder(nn.Module):
@@ -149,6 +157,33 @@ class FeatureOnlyLinkPredictor(nn.Module):
 
     def forward(self, x: Tensor, neighborhoods: None, pairs: Tensor) -> Tensor:
         return self.score_logits(self.encode(x, neighborhoods), pairs)
+
+
+def historical_target_popularity(edge_index: Tensor, num_nodes: int,
+                                 *, device: torch.device | str,
+                                 new_node_mask: Tensor | None = None) -> Tensor:
+    """log1p(in-degree) from HISTORICAL inference arcs only, never from labels.
+
+    Called independently for every temporal transition. In an inference graph
+    the newly arrived users have zero degree by construction.
+    """
+    if (edge_index.ndim != 2 or edge_index.shape[0] != 2
+            or edge_index.dtype != torch.long or num_nodes < 1):
+        raise ValueError("edge_index storico atteso [2,E] int64")
+    edges = edge_index.cpu()
+    if edges.numel() and bool(((edges < 0) | (edges >= num_nodes)).any().item()):
+        raise ValueError("Arco storico con nodo non valido")
+    if new_node_mask is not None:
+        m = new_node_mask.cpu().bool()
+        if m.shape != (num_nodes,):
+            raise ValueError("new_node_mask incompatibile")
+        if edges.numel() and bool((m[edges[0]] | m[edges[1]]).any().item()):
+            raise ValueError("Leakage: arco con nuovo utente nel grafo storico")
+    counts = torch.bincount(edges[1], minlength=num_nodes)
+    values = counts.float().log1p().to(device)
+    if new_node_mask is not None and bool((values[new_node_mask.to(device)] != 0).any().item()):
+        raise AssertionError("Utente nuovo con grado storico non nullo")
+    return values
 
 
 @dataclass

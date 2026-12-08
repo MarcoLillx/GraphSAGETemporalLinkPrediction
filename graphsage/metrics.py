@@ -267,8 +267,12 @@ def _model_from_checkpoint(path, device):
                   dropout=float(cfg['dropout']))
     if kwargs['input_dim'] != 768:
         raise ValueError('Le feature degli snapshot richiedono 768 dimensioni')
-    if mt == 'graphsage':
-        net = DirectedGraphSAGELinkPredictor(**kwargs, direction=cfg['direction'])
+    if mt in ('graphsage', 'graphsage_popularity'):
+        use_pop = mt == 'graphsage_popularity'
+        if bool(cfg.get('use_target_popularity', False)) != use_pop:
+            raise ValueError('Configurazione popolarita incoerente con model_type')
+        net = DirectedGraphSAGELinkPredictor(
+            **kwargs, direction=cfg['direction'], use_target_popularity=use_pop)
     elif mt == 'features_only':
         net = FeatureOnlyLinkPredictor(**kwargs)
     else:
@@ -281,6 +285,31 @@ def _model_from_checkpoint(path, device):
             or not bool(torch.isfinite(mu).all().item()) or not bool(torch.isfinite(std).all().item())):
         raise ValueError('Scaler checkpoint non valido')
     return net, ck, mt, mu, std
+
+
+def _ranking_target_popularity(data, net, device):
+    if not getattr(net, 'uses_target_popularity', False):
+        return None
+    from .models import historical_target_popularity
+    return historical_target_popularity(
+        data.bundle.edge_index, data.bundle.num_nodes, device=device,
+        new_node_mask=data.bundle.new_node_mask)
+
+
+def _score_ranking_logits(net, embeddings, pairs, prior):
+    if getattr(net, 'uses_target_popularity', False):
+        if prior is None:
+            raise ValueError('Prior storico mancante in fase di ranking')
+        return net.score_logits(embeddings, pairs, target_popularity=prior)
+    return net.score_logits(embeddings, pairs)
+
+
+def _optional_checkpoint_map(args) -> dict:
+    checkpoints = {'graphsage': args.graphsage_checkpoint,
+                   'features_only': args.baseline_checkpoint}
+    if args.popularity_checkpoint is not None:
+        checkpoints['graphsage_popularity'] = args.popularity_checkpoint
+    return checkpoints
 
 
 def _evaluate_ranking_model(data, checkpoint_path, sources: np.ndarray,
@@ -300,11 +329,12 @@ def _evaluate_ranking_model(data, checkpoint_path, sources: np.ndarray,
     features = (data_bundle.x.to(device) - mu) / std
     neighborhoods = (build_mean_neighborhoods(data_bundle.edge_index, data_bundle.num_nodes,
                      direction=ck['model_config']['direction'], device=device)
-                     if mt == 'graphsage' else None)
+                     if mt in ('graphsage', 'graphsage_popularity') else None)
     mask = data.new_mask
     new_targets = np.flatnonzero(mask).astype(np.int64)
     all_targets = np.arange(len(mask), dtype=np.int64)
     positive_by_source = _source_positive_index(data.positive_pairs)
+    prior = _ranking_target_popularity(data, net, device)
     per_source: list[dict] = []
     heap: list[tuple[float,int,int]] = []
     count_candidates = 0
@@ -323,7 +353,7 @@ def _evaluate_ranking_model(data, checkpoint_path, sources: np.ndarray,
                 pairs = torch.empty((j-i,2),dtype=torch.long,device=device)
                 pairs[:,0] = source
                 pairs[:,1] = torch.as_tensor(targets[i:j],dtype=torch.long,device=device)
-                logits = net.score_logits(embeddings,pairs)
+                logits = _score_ranking_logits(net, embeddings, pairs, prior)
                 raw_logits[i:j] = logits.cpu().numpy()
             if not np.isfinite(raw_logits).all():
                 raise FloatingPointError(f'Score non finiti alla sorgente {source}')
@@ -422,6 +452,52 @@ def _evaluate_ranking_model(data, checkpoint_path, sources: np.ndarray,
     return {'metrics':metrics,'summary':summary,'top_rows':top_rows}
 
 
+def _verified_previous_rankings(args, folder, sources, all_possible):
+    """Reuse original full validation summaries, verified before only scoring the variant.
+
+    This is not a new inference result. The reference report remains immutable,
+    and output clearly records the reference artifact and its SHA-256.
+    """
+    if args.reference_ranking_report is None:
+        return None
+    if args.popularity_checkpoint is None:
+        raise ValueError('--reference-ranking-report richiede --popularity-checkpoint')
+    if args.network_properties:
+        raise ValueError('Con --reference-ranking-report non usare --network-properties: '
+                         'il confronto topologico e disponibile dal run originale')
+    from .utils import sha256
+    import json,hashlib
+    path = args.reference_ranking_report
+    if not path.is_file():
+        raise FileNotFoundError(f'Report precedente assente: {path}')
+    meta = json.loads(path.read_text(encoding='utf-8'))
+    if (meta.get('transition') != '2024__to__Jan-Jul_25'
+            or meta.get('seed') != args.seed
+            or meta.get('top_links_budget') != args.top_links
+            or meta.get('ks') != list(args.ks)
+            or meta.get('selected_sources') != len(sources)
+            or meta.get('all_candidate_pairs') != all_possible
+            or meta.get('selected_source_indices_sha256') != hashlib.sha256(sources.tobytes()).hexdigest()
+            or meta.get('network_properties') is None):
+        raise ValueError('Il ranking di riferimento ha coorte/budget/split/seed non compatibili')
+    for name in ('inference-G.json','inference-id_map.json','inference-feats.npy',
+                 'positive_edges.edg','metadata.json'):
+        if meta['input_sha256'].get(name) != sha256(folder/name):
+            raise ValueError(f'Input del ranking di riferimento modificato: {name}')
+    for mt,p in [('graphsage',args.graphsage_checkpoint),('features_only',args.baseline_checkpoint)]:
+        reference = meta['models'][mt]
+        if reference.get('checkpoint_sha256') != sha256(p):
+            raise ValueError(f'Checkpoint di riferimento modificato: {mt}')
+        expected_pairs = all_possible if len(sources) == meta['all_sources'] else None
+        if (expected_pairs is not None and
+                reference['ranking_metrics']['candidate_pairs_scored'] != expected_pairs):
+            raise ValueError('Numero coppie incompatibile nel ranking precedente')
+        if reference['ranking_metrics']['global_top_links_returned'] != args.top_links:
+            raise ValueError(f'Budget diverso nella reference: {mt}')
+    print(f'[RIUSO] Ranking completo GraphSAGE e baseline verificato con SHA-256: {path}')
+    return meta
+
+
 def _validation_ranking(args) -> None:
     from pathlib import Path
     import hashlib
@@ -454,8 +530,14 @@ def _validation_ranking(args) -> None:
         print('[INFO] DEMO: sorgenti selezionate senza usare le label; ranking completo dei loro destinatari')
     if args.network_properties:
         print('[INFO] Topologia su grafo pieno con Louvain, clustering e BFS campionata: operazione CPU')
-    results = {}
-    for mt,check in [('graphsage',args.graphsage_checkpoint),('features_only',args.baseline_checkpoint)]:
+    reference = _verified_previous_rankings(args, folder, sources, all_possible)
+    results = ({mt:{'summary':reference['models'][mt],
+                    'metrics':reference['models'][mt]['ranking_metrics'],
+                    'top_rows':[]} for mt in ('graphsage','features_only')}
+               if reference is not None else {})
+    active = ({'graphsage_popularity':args.popularity_checkpoint} if reference is not None
+              else _optional_checkpoint_map(args))
+    for mt,check in active.items():
         print(f'[MODELLO] {mt}: {check}')
         r = _evaluate_ranking_model(data,check,sources,device=device,
                                     ks=args.ks,top_links=args.top_links,
@@ -478,11 +560,15 @@ def _validation_ranking(args) -> None:
     for k in common:
         a = results['graphsage']['metrics'].get(k)
         b = results['features_only']['metrics'].get(k)
-        rows.append({'metric':k,'graphsage':a,'features_only':b,
-                     'difference_graphsage_minus_baseline': a-b if a is not None and b is not None else None})
+        row={'metric':k,'graphsage':a,'features_only':b,
+             'difference_graphsage_minus_baseline': a-b if a is not None and b is not None else None}
+        if 'graphsage_popularity' in results:
+            c=results['graphsage_popularity']['metrics'].get(k)
+            row.update(graphsage_popularity=c,
+                       difference_popularity_minus_graphsage=(c-a if c is not None and a is not None else None))
+        rows.append(row)
     args.output_dir.mkdir(parents=True,exist_ok=True)
-    write_csv(args.output_dir/'comparison.csv',rows,
-              ['metric','graphsage','features_only','difference_graphsage_minus_baseline'])
+    write_csv(args.output_dir/'comparison.csv',rows,list(rows[0]))
     topology_rows = []
     if args.network_properties:
         edge_history = data.historical_edges
@@ -492,7 +578,10 @@ def _validation_ranking(args) -> None:
             ('predicted_graphsage',edge_history | {
                 (r['source_index'],r['target_index']) for r in results['graphsage']['top_rows']}),
             ('predicted_features_only',edge_history | {
-                (r['source_index'],r['target_index']) for r in results['features_only']['top_rows']})
+                (r['source_index'],r['target_index']) for r in results['features_only']['top_rows']}),
+            *([('predicted_graphsage_popularity',edge_history | {
+                (r['source_index'],r['target_index']) for r in results['graphsage_popularity']['top_rows']})]
+              if 'graphsage_popularity' in results else [])
         ]:
             print(f'[TOPOLOGIA] {label}: {len(edges):,} archi')
             props = directed_network_properties(data.bundle.num_nodes, edges,
@@ -521,6 +610,10 @@ def _validation_ranking(args) -> None:
         'input_sha256':{name:sha256(folder/name) for name in (
             'inference-G.json','inference-id_map.json','inference-feats.npy','positive_edges.edg','metadata.json')},
         'models':{key:res['summary'] for key,res in results.items()},
+        'reference_ranking': ({'path':str(args.reference_ranking_report),
+                              'sha256':sha256(args.reference_ranking_report),
+                              'reused_models':['graphsage','features_only']}
+                             if reference is not None else None),
         'comparison':rows,
         'network_property_rows':topology_rows,
         'limitations':[
@@ -608,7 +701,7 @@ def _ranking_summary_without_positives(n: int, ks: tuple[int, ...]) -> dict:
 
 
 def _score_all_targets(net, embeddings, source: int, targets: np.ndarray,
-                       device, batch_size: int) -> np.ndarray:
+                       device, batch_size: int, *, prior=None) -> np.ndarray:
     import torch
     raw = np.empty(len(targets), dtype=np.float32)
     for start in range(0,len(targets),batch_size):
@@ -616,7 +709,7 @@ def _score_all_targets(net, embeddings, source: int, targets: np.ndarray,
         pairs = torch.empty((stop-start,2), device=device, dtype=torch.long)
         pairs[:,0] = source
         pairs[:,1] = torch.as_tensor(targets[start:stop], device=device, dtype=torch.long)
-        raw[start:stop] = net.score_logits(embeddings,pairs).detach().cpu().numpy()
+        raw[start:stop] = _score_ranking_logits(net,embeddings,pairs,prior).detach().cpu().numpy()
     if not bool(np.isfinite(raw).all()):
         raise FloatingPointError('Score del modello non finiti')
     return raw
@@ -642,8 +735,9 @@ def _diagnostic_per_source(data, sources: np.ndarray, *, ks: tuple[int,...],
                   'candidates','positive_rate','ap_full','expected_random_ap'] + [
                     field for k in ks for field in (f'hits_at_{k}',f'precision_at_{k}',
                                                   f'recall_at_{k}',f'ap_at_{k}')]
-    all_rows: dict[str,list[dict]] = {model:[] for model in _DIAG_MODELS}
-    for model_name in _DIAG_MODELS:
+    evaluated_models = (*checkpoints.keys(), 'random', 'target_popularity')
+    all_rows: dict[str,list[dict]] = {model:[] for model in evaluated_models}
+    for model_name in evaluated_models:
         net = embeddings = None
         if model_name in checkpoints:
             net, ck, got_model, mean, std = _model_from_checkpoint(checkpoints[model_name],device)
@@ -652,11 +746,12 @@ def _diagnostic_per_source(data, sources: np.ndarray, *, ks: tuple[int,...],
             x = (data.bundle.x.to(device) - mean)/std
             nb = (build_mean_neighborhoods(data.bundle.edge_index,data.bundle.num_nodes,
                    direction=ck['model_config']['direction'],device=device)
-                  if model_name=='graphsage' else None)
+                  if model_name in ('graphsage','graphsage_popularity') else None)
             with torch.inference_mode():
                 embeddings=net.encode(x,nb)
             if not torch.isfinite(embeddings).all():
                 raise FloatingPointError('Embedding GraphSAGE o baseline non finiti')
+            prior = _ranking_target_popularity(data, net, device)
             del x,nb
         print(f'[DIAGNOSTICA] {model_name}: {len(sources):,} sorgenti selezionate')
         scored_pairs=0
@@ -680,7 +775,8 @@ def _diagnostic_per_source(data, sources: np.ndarray, *, ks: tuple[int,...],
                 else:
                     if model_name in checkpoints:
                         with torch.inference_mode():
-                            logits=_score_all_targets(net,embeddings,source,targets,device,batch_size)
+                            logits=_score_all_targets(net,embeddings,source,targets,device,batch_size,
+                                                      prior=prior)
                         # Identical tie policy to the original ranking.
                         order=np.lexsort((targets,-logits))
                         scored_pairs+=n
@@ -787,16 +883,17 @@ def _score_distribution_audit(data, checkpoints: dict, *, device, samples: int,
             raise ValueError(f'Checkpoint errato per {mt}')
         x=(data.bundle.x.to(device)-mu)/std
         nb=(build_mean_neighborhoods(data.bundle.edge_index,data.bundle.num_nodes,
-            direction=ck['model_config']['direction'],device=device) if mt=='graphsage' else None)
+            direction=ck['model_config']['direction'],device=device) if mt in ('graphsage','graphsage_popularity') else None)
         with torch.inference_mode():
             z=net.encode(x,nb)
+        prior = _ranking_target_popularity(data, net, device)
         for cat,pairs in sampled.items():
             values=np.empty(len(pairs),dtype=np.float32)
             with torch.inference_mode():
                 for i in range(0,len(pairs),batch_size):
                     j=min(i+batch_size,len(pairs))
-                    values[i:j]=net.score_logits(z,torch.as_tensor(
-                        pairs[i:j],dtype=torch.long,device=device)).cpu().numpy()
+                    values[i:j]=_score_ranking_logits(net,z,torch.as_tensor(
+                        pairs[i:j],dtype=torch.long,device=device),prior).cpu().numpy()
             if not np.isfinite(values).all():
                 raise FloatingPointError('Score campionati non finiti')
             observed=np.fromiter(((int(a),int(b)) in data.positive_set for a,b in pairs),
@@ -902,20 +999,25 @@ def _diagnostic_plots(aggregates: list[dict], distributions: list[dict], output_
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
-    groups=['graphsage','features_only','random','target_popularity']
+    from matplotlib.lines import Line2D
+    groups=['graphsage','features_only','graphsage_popularity','random','target_popularity']
+    present={r['model'] for r in aggregates}
+    groups=[g for g in groups if g in present]
     labels={'graphsage':'GraphSAGE','features_only':'DistilBERT + MLP',
-            'random':'Casuale','target_popularity':'Popolarita storico'}
+            'graphsage_popularity':'GraphSAGE + indegree storico',
+            'random':'Casuale','target_popularity':'Popolarita storica'}
     colors={'graphsage':'#407FAD','features_only':'#DC8B45',
+            'graphsage_popularity':'#9262BC',
             'random':'#839198','target_popularity':'#69A083'}
     categories=list(_DIAG_CATEGORIES)
     fig,ax=plt.subplots(figsize=(11,5.6))
-    x=np.arange(len(categories)); width=.19
+    x=np.arange(len(categories)); width=.76/len(groups)
     for i,group in enumerate(groups):
         y=[]
         for cat in categories:
             row=next(r for r in aggregates if r['model']==group and r['category']==cat)
             y.append(row['map_on_positive_sources'] or 0)
-        ax.bar(x+(i-1.5)*width,y,width,label=labels[group],color=colors[group])
+        ax.bar(x+(i-(len(groups)-1)/2)*width,y,width,label=labels[group],color=colors[group])
     ax.set_xticks(x,categories)
     ax.set_ylabel('MAP per sorgente con almeno un link positivo')
     ax.set_title('Validation: ranking separato per categoria di arco')
@@ -927,20 +1029,21 @@ def _diagnostic_plots(aggregates: list[dict], distributions: list[dict], output_
 
     fig,ax=plt.subplots(figsize=(11,5.5))
     x=np.arange(len(categories))
-    for mt,shift,color in [('graphsage',-.16,'#407FAD'),('features_only',.16,'#DC8B45')]:
-        for i,cat in enumerate(categories):
+    scored=[g for g in ('graphsage','features_only','graphsage_popularity') if g in present]
+    for i,mt in enumerate(scored):
+        shift=(i-(len(scored)-1)/2)*.24
+        for ix,cat in enumerate(categories):
             row=next(r for r in distributions if r['model']==mt and r['category']==cat)
             low=row['p25_logit'];mid=row['median_logit'];high=row['p75_logit']
-            ax.plot([i+shift]*2,[low,high],linewidth=9,alpha=.7,color=color,
+            ax.plot([ix+shift]*2,[low,high],linewidth=9,alpha=.7,color=colors[mt],
                     solid_capstyle='round')
-            ax.scatter([i+shift],[mid],marker='o',color=color,edgecolor='white',s=62,zorder=3)
+            ax.scatter([ix+shift],[mid],marker='o',color=colors[mt],edgecolor='white',s=62,zorder=3)
     ax.set_xticks(x,categories)
     ax.axhline(0,color='#b5b5b5',linewidth=.75)
     ax.set_ylabel('Logit grezzo: mediana e intervallo interquartile')
     ax.set_title('Punteggi per categoria (coppie uniformemente campionate)')
-    from matplotlib.lines import Line2D
-    ax.legend(handles=[Line2D([0],[0],color='#407FAD',linewidth=6,label='GraphSAGE'),
-                       Line2D([0],[0],color='#DC8B45',linewidth=6,label='DistilBERT + MLP')])
+    ax.legend(handles=[Line2D([0],[0],color=colors[mt],linewidth=6,label=labels[mt])
+                       for mt in scored])
     ax.grid(axis='y',alpha=.2)
     fig.tight_layout()
     fig.savefig(output_folder/'score_by_category.png',dpi=180)
@@ -977,10 +1080,11 @@ def _validation_diagnostics(args) -> None:
         print('[NOTA] Coorte stratificata old/new, NON campione proporzionale; '
               'MAP categoria e ranking esatti SOLO per le sorgenti scelte')
     device=resolve_device(args.device)
-    checkpoints={'graphsage':args.graphsage_checkpoint,
-                 'features_only':args.baseline_checkpoint}
+    checkpoints=_optional_checkpoint_map(args)
     args.output_dir.mkdir(parents=True,exist_ok=True)
-    prior=_prior_global_top_audit(args,checkpoints,data,folder,args.output_dir)
+    prior=_prior_global_top_audit(args,
+          {k:checkpoints[k] for k in ('graphsage','features_only')},
+          data,folder,args.output_dir)
     category_rows=_diagnostic_per_source(data,sources,ks=args.ks,seed=args.seed,
                          checkpoints=checkpoints,device=device,batch_size=args.batch_size,
                          output_folder=args.output_dir)
@@ -1074,12 +1178,16 @@ def main() -> None:
     from .models import PROJECT_ROOT
     p = argparse.ArgumentParser(description='Metriche binarie e ranking candidate-complete per sorgente sulla VALIDATION')
     p.add_argument('--self-test',action='store_true')
-    p.add_argument('--rank-validation', action='store_true', help='Valuta i due checkpoint sulla sola validation')
+    p.add_argument('--rank-validation', action='store_true', help='Ranking validation: due checkpoint storici, piu eventuale GraphSAGE+popolarita')
     p.add_argument('--diagnose-validation', action='store_true', help='Diagnosi per categoria, baseline casuale/popolarita e logit, SOLO validation')
     p.add_argument('--graphsage-checkpoint',type=Path,
                    default=PROJECT_ROOT/'reports'/'training_full'/'graphsage_mean_temporal.pt')
     p.add_argument('--baseline-checkpoint',type=Path,
                    default=PROJECT_ROOT/'reports'/'baseline_features_only_extended'/'features_only_temporal.pt')
+    p.add_argument('--popularity-checkpoint',type=Path,default=None,
+                   help='Checkpoint rolling stage 3 GraphSAGE + log1p(indegree target storico)')
+    p.add_argument('--reference-ranking-report',type=Path,default=None,
+                   help='Ranking validation preesistente con hash verificati: riusa i due modelli originali e valuta solo la variante')
     p.add_argument('--data-root',type=Path,default=PROJECT_ROOT/'processed'/'graphsage_temporal')
     p.add_argument('--output-dir',type=Path,default=PROJECT_ROOT/'reports'/'ranking_validation_demo')
     p.add_argument('--device',choices=('cpu','cuda','auto'),default='auto')
@@ -1103,6 +1211,8 @@ def main() -> None:
         _ranking_self_test()
         _diagnostic_self_test()
         return
+    if args.reference_ranking_report is not None and args.diagnose_validation:
+        p.error('--reference-ranking-report vale solo per --rank-validation')
     if args.rank_validation and args.diagnose_validation:
         p.error('Usare --rank-validation OPPURE --diagnose-validation')
     if not args.rank_validation and not args.diagnose_validation:

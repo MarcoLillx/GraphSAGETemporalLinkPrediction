@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "based_on_upload": "graphsage_current_modules.zip",
+  "expected_original_sha256": {
+    "prediction.py": "f6d88aaa91ff7538c0382411bb9c19ba92e7d76899b5e980dbc94740e57069c2",
+    "models.py": "3a1f5a9096c06b10e2315d76e30736c1a4e3c2eff512055282b88bfafcb622c3",
+    "supervised_train.py": "cdc3ecb041e52cb421a756e1250d311d023bd88cd4ed7f146cd6dbb2fc7af974",
+    "metrics.py": "8c2fa7db16c73c5ca81a7c0b44462e08a0a07e20e71c8675f0400e07028d7be6"
+  },
+  "replacement_sha256": {
+    "prediction.py": "4f60746d6303efd183ad124cfe88e9a7fe0a857232fb450e02370b106965fb5f",
+    "models.py": "07bda76c76cc1cccb8b2c13b3494536ad9c984277df4a15ce06d21597e44f5b2",
+    "supervised_train.py": "f2b1f2bc4aa65c8a8c0e413878810ab59e70bf95a161a91a50138ab68ee8ba59",
+    "metrics.py": "9524ba5cc2d41ad05ca55065a357a365d2d41b004728b3884b2a28c294e310d1"
+  },
+  "unchanged": [
+    "aggregators.py",
+    "minibatch.py"
+  ],
+  "tests": [
+    "self tests",
+    "mini stage3",
+    "mini ranking",
+    "mini diagnostic",
+    "mini topology",
+    "reference compatibility"
+  ]
+}
