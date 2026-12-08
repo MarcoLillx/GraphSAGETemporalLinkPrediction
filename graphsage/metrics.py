@@ -4,7 +4,7 @@ AVVERTENZA METODOLOGICA:
   ROC-AUC, average precision (AP), precision/recall/F1 e sampled MAP calcolati
   su negativi campionati NON stimano automaticamente le prestazioni sull'intero
   spazio dei candidati. La MAP completa per sorgente richiede il ranking di
-  TUTTI i destinatari eleggibili: sara' sviluppata separatamente.
+  TUTTI i destinatari eleggibili: disponibile con --rank-validation --max-sources 0.
 
 Qui AP e' l'average precision GLOBALE della classificazione binaria.
 La sampled MAP e' la media delle AP per sorgenti con almeno un positivo E

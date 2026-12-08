@@ -65,7 +65,7 @@ class GraphSAGEMeanEncoder(nn.Module):
 
 
 class DirectedGraphSAGELinkPredictor(nn.Module):
-    """Encoder + decoder. Training/negative sampling will be added later."""
+    """Encoder + decoder, trained by graphsage.supervised_train."""
 
     def __init__(
         self,
@@ -284,6 +284,22 @@ def _test_small_graph() -> None:
     # Incoming/outgoing operators cannot be swapped unnoticed.
     inverted = build_mean_neighborhoods(edge_index.flip(0), 5, direction="inout")
     assert not torch.allclose(inout.aggregate(x)[0], inverted.aggregate(x)[0])
+    # Dense reference for BOTH encoder layers; isolates have only a self path.
+    with torch.no_grad():
+        dense_in = inout.incoming.to_dense()
+        dense_out = inout.outgoing.to_dense()
+        expected = x
+        for layer in (predictor.encoder.layer1, predictor.encoder.layer2):
+            expected = F.normalize(F.relu(layer.linear(torch.cat(
+                (expected, dense_in @ expected, dense_out @ expected), dim=-1))), p=2, dim=-1)
+        torch.testing.assert_close(predictor.encode(x, inout), expected)
+        # A relabeling of tensor rows must only relabel embeddings, not scores.
+        permutation = torch.tensor([4, 2, 0, 3, 1])
+        inverse = torch.argsort(permutation)
+        permuted_graph = build_mean_neighborhoods(inverse[edge_index], 5)
+        permuted_z = predictor.encode(x[permutation], permuted_graph)
+        torch.testing.assert_close(permuted_z, expected[permutation])
+        torch.testing.assert_close(predictor.score_logits(permuted_z, inverse[pairs]), logits)
     baseline = FeatureOnlyLinkPredictor(
         input_dim=4, hidden_dim=8, embedding_dim=6,
         decoder_hidden_dim=10, dropout=0.0,

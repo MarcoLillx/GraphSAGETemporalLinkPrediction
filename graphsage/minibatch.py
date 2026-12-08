@@ -16,7 +16,7 @@ This is label-aware sampling, not an actual prediction/inference procedure.
 
 The negative distribution is ARTIFICIAL and class-balanced: its AUC, precision,
 recall, F1 and sampled MAP are not automatically population-wide metrics. A
-candidate-complete ranking evaluation must be implemented separately.
+candidate-complete ranking evaluation is provided separately by graphsage.metrics.
 
 CLI validation (no outputs, no training, CPU only):
     python -m graphsage.minibatch --self-test

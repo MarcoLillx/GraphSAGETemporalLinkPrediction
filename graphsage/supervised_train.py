@@ -739,9 +739,413 @@ def run(args: argparse.Namespace) -> None:
         print("[COMPLETATO] Training terminato e checkpoint salvato")
 
 
+# --- Expanding-window, rolling-origin retraining (explicit addition to TF1-derived trainer) ---
+# Each stage creates a NEW randomly initialized network AND optimizer. After a
+# snapshot has served as validation, its observed links may enter the training
+# window of the next stage. The Jul-25 final test is NEVER opened here.
+
+@dataclass(frozen=True)
+class RollingStage:
+    index: int
+    name: str
+    training: tuple[str, ...]
+    validation: str | None
+
+
+ROLLING_STAGES = (
+    RollingStage(1, "stage_01_2023", TRAIN_TRANSITIONS[:1], TRAIN_TRANSITIONS[1]),
+    RollingStage(2, "stage_02_2024", TRAIN_TRANSITIONS[:2], TRAIN_TRANSITIONS[2]),
+    RollingStage(3, "stage_03_Jan-Jul_25", TRAIN_TRANSITIONS, VALIDATION_TRANSITION),
+    RollingStage(4, "stage_04_final_refit", (*TRAIN_TRANSITIONS, VALIDATION_TRANSITION), None),
+)
+
+
+def _rolling_stage_folder(args: argparse.Namespace, stage: RollingStage) -> Path:
+    return args.output_dir / args.model_type / stage.name
+
+
+def _new_rolling_model(args: argparse.Namespace, device: torch.device) -> nn.Module:
+    common = dict(input_dim=768, hidden_dim=args.hidden_dim,
+                  embedding_dim=args.embedding_dim,
+                  decoder_hidden_dim=args.decoder_hidden_dim, dropout=args.dropout)
+    if args.model_type == "graphsage":
+        return DirectedGraphSAGELinkPredictor(direction=args.direction, **common).to(device)
+    if args.model_type == "features_only":
+        return FeatureOnlyLinkPredictor(**common).to(device)
+    raise ValueError(f"Tipo di modello sconosciuto: {args.model_type}")
+
+
+def _model_fingerprint(model: nn.Module) -> str:
+    """SHA-256 of exact initial weights, to demonstrate independent reinitialization."""
+    digest = hashlib.sha256()
+    for key, tensor in sorted(model.state_dict().items()):
+        array = tensor.detach().cpu().contiguous().numpy()
+        digest.update(key.encode("utf-8"))
+        digest.update(str(array.dtype).encode("ascii"))
+        digest.update(str(array.shape).encode("ascii"))
+        digest.update(array.tobytes())
+    return digest.hexdigest()
+
+
+def _rolling_validate_flags(args: argparse.Namespace) -> None:
+    if args.self_test or args.dry_run or args.smoke_test:
+        raise ValueError("La modalita' rolling non si combina con i test legacy")
+    if args.compare_report is not None:
+        raise ValueError("--compare-report riguarda il training condiviso legacy, non il protocollo rolling")
+    if args.batch_size < 1 or args.epochs < 1 or args.patience < 1:
+        raise ValueError("batch-size, epochs e patience devono essere >= 1")
+    if args.seed < 0 or args.lr <= 0 or args.weight_decay < 0 or args.clip_grad < 0:
+        raise ValueError("Seed o iperparametri di ottimizzazione non validi")
+    if not (0 <= args.dropout < 1) or min(args.hidden_dim, args.embedding_dim, args.decoder_hidden_dim) < 1:
+        raise ValueError("Dimensioni/dropout non validi")
+    if args.negatives_per_positive < 1:
+        raise ValueError("--negatives-per-positive deve essere >= 1")
+    for name in ("train_max_positives", "validation_max_positives"):
+        if getattr(args, name) is not None and getattr(args, name) < 1:
+            raise ValueError(f"--{name.replace('_','-')} deve essere positivo")
+    if args.rolling_smoke_test and args.rolling_stage not in (None, "1"):
+        raise ValueError("Lo smoke test rolling utilizza soltanto lo stage 1")
+    if args.rolling_stage == "final" and args.rolling_smoke_test:
+        raise ValueError("Il refit finale non ha uno smoke-test con validation")
+
+
+def _rolling_preflight(args: argparse.Namespace, stages: list[RollingStage]) -> None:
+    """Inspect ONLY allowed temporal metadata, never read final-test files."""
+    for stage in stages:
+        for period in (*stage.training, *((stage.validation,) if stage.validation else ())):
+            meta_path = args.data_root / "transitions" / period / "metadata.json"
+            if not meta_path.is_file():
+                raise FileNotFoundError(f"Metadata della transizione assenti: {meta_path}")
+            metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+            _check_temporal_metadata(period, metadata)
+        print(f"[ROLLING PRECHECK] {stage.name}: train={list(stage.training)}, "
+              f"validation={stage.validation or 'NESSUNA (refit finale)'}")
+    print("[GARANZIA] La transizione Jan-Jul_25__to__Jul_25 NON viene aperta")
+
+
+def _rolling_hparams(args: argparse.Namespace) -> dict:
+    return {
+        "seed": args.seed, "negatives_per_positive": args.negatives_per_positive,
+        "train_max_positives": args.train_max_positives,
+        "validation_max_positives": args.validation_max_positives,
+        "model_type": args.model_type, "direction": args.direction if args.model_type == "graphsage" else None,
+        "hidden_dim": args.hidden_dim, "embedding_dim": args.embedding_dim,
+        "decoder_hidden_dim": args.decoder_hidden_dim, "dropout": args.dropout,
+        "batch_size": args.batch_size, "lr": args.lr,
+        "weight_decay": args.weight_decay, "clip_grad": args.clip_grad,
+        "epochs_max": args.epochs, "patience": args.patience,
+    }
+
+
+def _rolling_inputs_hashes(args: argparse.Namespace, stage: RollingStage) -> dict:
+    files = ("inference-G.json", "inference-id_map.json", "inference-feats.npy",
+             "positive_edges.edg", "metadata.json")
+    # No later validation or held-out test is accessed, even for provenance.
+    return {
+        name: {filename: _sha256(args.data_root / "transitions" / name / filename)
+               for filename in files}
+        for name in (*stage.training, *((stage.validation,) if stage.validation else ()))
+    }
+
+
+def _rolling_manifest(args: argparse.Namespace, stage: RollingStage, initial_sha: str,
+                      output_folder: Path, saved_filenames: list[str],
+                      *, stage_3_reference: Path | None = None) -> dict:
+    code_root = Path(__file__).resolve().parent
+    code_names = ("aggregators.py", "models.py", "prediction.py", "minibatch.py",
+                  "metrics.py", "supervised_train.py")
+    return {
+        "schema_version": 1,
+        "protocol": "expanding_window_reinitialized_from_scratch",
+        "stage": stage.index, "stage_name": stage.name,
+        "training_transitions": list(stage.training),
+        "validation_transition": stage.validation,
+        "test_transition": "Jan-Jul_25__to__Jul_25",  # NAME ONLY: NEVER OPENED
+        "test_labels_read": False,
+        "initial_weights_sha256": initial_sha,
+        "new_model_and_optimizer_per_stage": True,
+        "hyperparameters": _rolling_hparams(args),
+        "environment": {
+            "python": sys.version.split()[0], "pytorch": torch.__version__,
+            "numpy": np.__version__, "cuda_runtime": torch.version.cuda,
+            "device": str(args.device), "determinism_note": "Seeds fixed; CUDA not guaranteed bitwise exact",
+        },
+        "input_sha256": _rolling_inputs_hashes(args, stage),
+        "code_sha256": {name: _sha256(code_root / name) for name in code_names},
+        "stage3_selection_reference_sha256": _sha256(stage_3_reference)
+        if stage_3_reference else None,
+        "output_sha256": {name: _sha256(output_folder / name) for name in saved_filenames},
+    }
+
+
+def _rolling_check_stage3_selection(args: argparse.Namespace) -> tuple[int, Path, dict]:
+    path = _rolling_stage_folder(args, ROLLING_STAGES[2]) / "metrics.json"
+    if not path.is_file():
+        raise FileNotFoundError("Prima del refit finale serve la validation stage 3: " + str(path))
+    report = json.loads(path.read_text(encoding="utf-8"))
+    protocol = report.get("rolling_protocol", {})
+    if (protocol.get("stage") != 3 or
+            protocol.get("training") != list(TRAIN_TRANSITIONS) or
+            protocol.get("validation") != VALIDATION_TRANSITION or
+            report.get("model_type") != args.model_type or report.get("test") is not None):
+        raise ValueError("Il report stage 3 non documenta la validation rolling attesa")
+    recorded = report.get("hyperparameters", {})
+    current = _rolling_hparams(args)
+    # Early stopping and maximum epochs are used ONLY in stage 3 selection.
+    comparable = set(current) - {"epochs_max", "patience"}
+    differences = {k: (recorded.get(k), current[k]) for k in comparable if recorded.get(k) != current[k]}
+    if differences:
+        raise ValueError(f"Refit finale non confrontabile con stage 3: {differences}")
+    best_epoch = report.get("best_epoch")
+    if type(best_epoch) is not int or best_epoch < 1:
+        raise ValueError("best_epoch stage 3 assente o non valido")
+    # Reject stale/tampered stage-3 results and altered data before final refit.
+    provenance_file = path.parent / "run_manifest.json"
+    if not provenance_file.is_file():
+        raise FileNotFoundError(f"Manifest stage 3 mancante: {provenance_file}")
+    provenance = json.loads(provenance_file.read_text(encoding="utf-8"))
+    if provenance.get("output_sha256", {}).get("metrics.json") != _sha256(path):
+        raise ValueError("Il report stage 3 non coincide con il manifest firmato da SHA-256")
+    expected_hashes = provenance.get("input_sha256")
+    if expected_hashes != _rolling_inputs_hashes(args, ROLLING_STAGES[2]):
+        raise ValueError("Gli input dei tre training/validation precedenti sono cambiati")
+    return best_epoch, path, report
+
+
+def _rolling_train_stage(args: argparse.Namespace, stage: RollingStage,
+                         device: torch.device, *, smoke: bool = False) -> dict | None:
+    """Train expanding history with freshly initialized parameters and optimizer.
+
+    Stages 1-3: evaluate one strictly later validation transition.
+    Stage 4: train first four transitions for fixed epochs chosen in stage 3;
+             NEVER open the held-out test, no validation metrics on training data.
+    """
+    folder = _rolling_stage_folder(args, stage)
+    if not smoke and not args.overwrite and folder.exists() and any(folder.iterdir()):
+        raise FileExistsError(f"Output rolling presente: {folder}; usare nuova --output-dir (consigliato)")
+    stage3_ref = None
+    if stage.validation is None:
+        epochs, stage3_ref, stage3_report = _rolling_check_stage3_selection(args)
+        print(f"[REFIT] Epoche fissate dalla sola validation stage 3: {epochs}; "
+              "nessuna valutazione durante il refit")
+    else:
+        epochs = 1 if smoke else args.epochs
+
+    fix_seeds(args.seed)
+    training_data = [_read(period, args.data_root) for period in stage.training]
+    val_data = _read(stage.validation, args.data_root) if stage.validation else None
+    scaler = FeatureScaler.fit(training_data)
+    print(f"[SCALER] {scaler.examples:,} righe dai soli snapshot di training {list(stage.training)}")
+    contexts = [prepare_context(d, scaler, device, args.direction, model_type=args.model_type)
+                for d in training_data]
+    validation_context = (prepare_context(val_data, scaler, device, args.direction, model_type=args.model_type)
+                          if val_data is not None else None)
+    validation_samples = (_sample(val_data, k=args.negatives_per_positive,
+                                  seed=args.seed + 222222,
+                                  max_positives=16 if smoke else args.validation_max_positives)
+                          if val_data is not None else None)
+    model = _new_rolling_model(args, device)
+    init_sha = _model_fingerprint(model)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    if optimizer.state_dict()["state"]:
+        raise AssertionError("L'optimizer rolling non e' nuovo")
+    print(f"[RESET] stage={stage.index}; nuovo modello e nuovo optimizer; "
+          f"sha256(pesi iniziali)={init_sha[:16]}...")
+
+    best_auc, best_epoch, best_threshold = -1.0, 0, None
+    best_state: dict[str, Tensor] | None = None
+    best_report = None
+    history: list[dict] = []
+    for epoch in range(1, epochs + 1):
+        losses = []
+        for i, context in enumerate(contexts):
+            sampled = _sample(context.data, k=args.negatives_per_positive,
+                              seed=args.seed + epoch * 1009 + i * 17,
+                              max_positives=16 if smoke else args.train_max_positives)
+            losses.append(train_one_context(model, optimizer, context, sampled,
+                                            batch_size=args.batch_size,
+                                            seed=args.seed + epoch * 997 + i,
+                                            clip_grad=args.clip_grad))
+        train_loss = float(np.mean(losses))
+        if validation_context is None:
+            history.append({"epoch": epoch, "train_loss_mean_over_transitions": train_loss})
+            print(f"[ROLLING FINAL EPOCA {epoch:02d}/{epochs:02d}] loss={train_loss:.5f}; validation=N/A")
+            continue
+        scores = predict_probabilities(model, validation_context, validation_samples,
+                                       batch_size=args.batch_size)
+        y = validation_samples.labels.numpy()
+        threshold = best_f1_threshold(y, scores)
+        val_report = binary_evaluation(y, scores, threshold=threshold,
+                                       source_indices=validation_samples.pairs[:, 0].numpy())
+        history.append({"epoch": epoch, "train_loss_mean_over_transitions": train_loss,
+                        "val": val_report.as_dict()})
+        print(f"[ROLLING {stage.index} EPOCA {epoch:02d}/{epochs:02d}] "
+              f"loss={train_loss:.5f}; val AUC={val_report.roc_auc:.4f}, "
+              f"AP={val_report.average_precision_sampled:.4f}, "
+              f"F1={val_report.f1:.4f}")
+        if val_report.roc_auc > best_auc + 1e-7:
+            best_auc, best_epoch, best_threshold = val_report.roc_auc, epoch, threshold
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            best_report = val_report
+        elif epoch - best_epoch >= args.patience:
+            print(f"[ROLLING EARLY STOPPING] stage {stage.index}; patience={args.patience}")
+            break
+
+    if smoke:
+        print("[ROLLING SMOKE OK] Nessun checkpoint o report salvato; nessun test finale letto")
+        return None
+
+    if stage.validation is None:
+        best_epoch = epochs
+        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        # The threshold from an earlier model is NOT carried over as calibrated.
+        best_threshold = None
+    if best_state is None or best_epoch < 1:
+        raise RuntimeError("Lo stage rolling non ha prodotto un checkpoint")
+
+    checkpoint_name = "graphsage_mean_temporal.pt" if args.model_type == "graphsage" else "features_only_temporal.pt"
+    # Stages 1-3 can be used as validation checkpoints; final refit is intentionally
+    # marked as NOT validation-only compatible to prevent validation reuse.
+    checkpoint = {
+        "model_type": args.model_type, "model_state_dict": best_state,
+        "normalizer_mean": scaler.mean, "normalizer_std": scaler.std,
+        "normalizer_train_rows": scaler.examples,
+        "model_config": {
+            "input_dim": 768, "hidden_dim": args.hidden_dim, "embedding_dim": args.embedding_dim,
+            "decoder_hidden_dim": args.decoder_hidden_dim,
+            "direction": args.direction if args.model_type == "graphsage" else None,
+            "dropout": args.dropout, "model_type": args.model_type,
+        },
+        "training_transitions": list(stage.training),
+        "validation_transition": stage.validation,
+        "test_transition": TEST_TRANSITION,  # Name recorded, not loaded
+        "best_epoch": best_epoch,
+        "threshold_from_validation": best_threshold,
+        "seed": args.seed,
+        "rolling_stage": stage.index,
+        "rolling_protocol": "expanding_window_from_scratch",
+    }
+    report = {
+        "schema_version": 3, "model_type": args.model_type,
+        "rolling_protocol": {
+            "stage": stage.index, "stage_name": stage.name,
+            "training": list(stage.training), "validation": stage.validation,
+            "test": TEST_TRANSITION, "test_usage": "never opened",
+            "reinitialized_model_and_optimizer": True,
+            "scaler_fit_on_training_only": True,
+            "no_future_edges_in_aggregation": True,
+            "negative_sampling": "directed stratified; balanced 1:k; excludes target positive edges",
+            "early_stopping": "validation sampled AUC" if stage.validation else "none: fixed epoch refit",
+            "warning": "validation AP/AUC/F1 on sampled negatives, NOT candidate-complete ranking",
+        },
+        "hyperparameters": _rolling_hparams(args),
+        "initial_weights_sha256": init_sha,
+        "normalizer_train_rows": scaler.examples,
+        "best_epoch": best_epoch,
+        "validation_best": best_report.as_dict() if best_report is not None else None,
+        "final_refit_epochs_selected_from_stage3": epochs if stage.validation is None else None,
+        "test": None,
+        "history": history,
+    }
+    folder.mkdir(parents=True, exist_ok=True)
+    _atomic_save(folder / checkpoint_name, checkpoint)
+    _atomic_json(folder / "metrics.json", report)
+    if stage.validation:
+        columns = ["epoch", "train_loss_mean_over_transitions", "roc_auc_sampled",
+                   "average_precision_sampled", "precision_sampled", "recall_sampled",
+                   "f1_sampled", "threshold_from_validation", "sampled_map_mixed_sources"]
+        rows = [dict(epoch=h["epoch"], train_loss_mean_over_transitions=h["train_loss_mean_over_transitions"],
+                     **{k: h["val"].get(k) for k in columns[2:]}) for h in history]
+    else:
+        columns = ["epoch", "train_loss_mean_over_transitions"]
+        rows = history
+    _atomic_csv(folder / "history.csv", columns, rows)
+    saved = [checkpoint_name, "metrics.json", "history.csv"]
+    _atomic_json(folder / "run_manifest.json", _rolling_manifest(
+        args, stage, init_sha, folder, saved, stage_3_reference=stage3_ref))
+    print(f"[ROLLING SAVED] {folder}; best_epoch={best_epoch}; "
+          f"validation AUC={best_auc:.4f}" if stage.validation else
+          f"[REFIT SAVED] {folder}; fixed_epochs={best_epoch}; TEST NON LETTO")
+    return report
+
+
+def _rolling_update_summary(args: argparse.Namespace) -> None:
+    """Concise multi-stage table suitable for the academic report."""
+    rows = []
+    reference_hyperparameters = None
+    for stage in ROLLING_STAGES:
+        p = _rolling_stage_folder(args, stage) / "metrics.json"
+        if not p.is_file():
+            continue
+        report = json.loads(p.read_text(encoding="utf-8"))
+        if report.get("rolling_protocol", {}).get("stage") != stage.index:
+            raise ValueError(f"Il report non corrisponde allo stage: {p}")
+        hparams = report.get("hyperparameters")
+        if reference_hyperparameters is None:
+            reference_hyperparameters = hparams
+        elif hparams != reference_hyperparameters:
+            raise ValueError("Stage con iperparametri differenti: non creo un riepilogo "
+                             f"fuorviante ({p}). Usare una nuova --output-dir")
+        scores = report.get("validation_best") or {}
+        rows.append({
+            "stage": stage.index, "phase": stage.name,
+            "training_transitions": " | ".join(stage.training),
+            "validation_transition": stage.validation or "NONE_FINAL_REFIT",
+            "training_snapshots": len(stage.training),
+            "normalizer_rows": report["normalizer_train_rows"],
+            "best_epoch": report["best_epoch"],
+            "roc_auc_sampled": scores.get("roc_auc_sampled"),
+            "average_precision_sampled": scores.get("average_precision_sampled"),
+            "f1_sampled": scores.get("f1_sampled"),
+            "test_used": False,
+        })
+    if rows:
+        path = args.output_dir / args.model_type / "rolling_summary.csv"
+        _atomic_csv(path, list(rows[0]), rows)
+        print(f"[ROLLING SUMMARY] {path}")
+
+
+def run_rolling(args: argparse.Namespace) -> None:
+    _rolling_validate_flags(args)
+    if args.rolling_smoke_test:
+        stage_list = [ROLLING_STAGES[0]]
+    elif args.rolling_stage == "final":
+        stage_list = [ROLLING_STAGES[3]]
+    elif args.rolling_stage in (None, "all"):
+        stage_list = list(ROLLING_STAGES[:3])
+    else:
+        stage_list = [ROLLING_STAGES[int(args.rolling_stage) - 1]]
+    if args.rolling_dry_run:
+        _rolling_preflight(args, stage_list)
+        print("[ROLLING DRY RUN OK] Solo metadata storici; zero training, zero output")
+        return
+    device = resolve_device(args.device)
+    print(f"[ROLLING MODE] {args.model_type}; device={device}; seed={args.seed}; "
+          "TRAIN+VALIDATION CRONOLOGICI; TEST FINALE SEMPRE ESCLUSO")
+    # Guard ALL stage output folders *before* starting to avoid partial reruns.
+    if not args.rolling_smoke_test and not args.overwrite:
+        for stage in stage_list:
+            folder = _rolling_stage_folder(args, stage)
+            if folder.exists() and any(folder.iterdir()):
+                raise FileExistsError(f"Output stage gia' esistente: {folder}; usa una nuova --output-dir")
+    for stage in stage_list:
+        # In a multi-stage run, do not inspect later-stage metadata before this
+        # stage has finished. Training stays strictly forward in time.
+        _rolling_preflight(args, [stage])
+        _rolling_train_stage(args, stage, device, smoke=args.rolling_smoke_test)
+    if not args.rolling_smoke_test:
+        _rolling_update_summary(args)
+        print("[ROLLING COMPLETATO] Stage terminati; test finale NON aperto")
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    p.add_argument("--rolling-stage", choices=("1", "2", "3", "all", "final"), default=None,
+                   help="Riaddestramento da zero: 1/2/3=stage cronologico, all=tre stage, final=refit dopo stage 3")
+    p.add_argument("--rolling-smoke-test", action="store_true",
+                   help="Solo stage 1, un'epoca e 16 positivi, nessun file creato")
+    p.add_argument("--rolling-dry-run", action="store_true",
+                   help="Controllo solo metadata dei periodi autorizzati, nessun training")
     p.add_argument("--model-type", choices=("graphsage", "features_only"), default="graphsage",
                    help="GraphSAGE strutturale oppure baseline solo feature testuali")
     p.add_argument("--compare-report", type=Path, default=None,
@@ -775,7 +1179,10 @@ def main() -> None:
     args = p.parse_args()
     if sum([args.self_test, args.dry_run, args.smoke_test]) > 1:
         p.error("Selezionare una sola tra --self-test, --dry-run, --smoke-test")
-    run(args)
+    if args.rolling_stage is not None or args.rolling_smoke_test or args.rolling_dry_run:
+        run_rolling(args)
+    else:
+        run(args)
 
 
 if __name__ == "__main__":

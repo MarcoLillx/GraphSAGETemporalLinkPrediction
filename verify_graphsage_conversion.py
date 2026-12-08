@@ -195,11 +195,14 @@ def verify(args: argparse.Namespace) -> None:
     require(emb_manifest.get("snapshots", [])[:len(sources)] == sources,
             "Manifest degli embedding differente dai CSV originali")
     print("[OK] Fingerprint e manifest degli embedding coerenti con i CSV")
+    # --through selects a prefix even when conversion produced all snapshots.
+    # Only the selected files are verified; later entries are not evidence of
+    # verification and must not force opening the held-out final transition.
     require(isinstance(bundle.get("snapshots"), list) and
-            len(bundle["snapshots"]) == len(sources),
+            len(sources) <= len(bundle["snapshots"]) <= len(SNAPSHOTS),
             "Manifest conversione: numero di snapshot errato")
     require(isinstance(bundle.get("transitions"), list) and
-            len(bundle["transitions"]) == len(sources) - 1,
+            len(bundle["transitions"]) == len(bundle["snapshots"]) - 1,
             "Manifest conversione: numero di transizioni errato")
 
     earlier_map: dict[str, int] = {}
@@ -287,7 +290,8 @@ def verify(args: argparse.Namespace) -> None:
         del current_features
         gc.collect()
 
-    print("\n[VERIFICA COMPLETATA] Tutti i bundle e i contesti GraphSAGE sono coerenti.")
+    print(f"\n[VERIFICA COMPLETATA] Bundle e contesti verificati fino a {args.through}; "
+          "gli snapshot successivi non sono stati verificati.")
     print("Nessun file originale o generato e' stato modificato.")
     print("IMPORTANTE: questo controllo non valuta negative sampling, "
           "normalizzazione o correttezza del futuro training.")
