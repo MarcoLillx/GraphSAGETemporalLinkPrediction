@@ -15,7 +15,6 @@ gcn_back
 *.synctex.gz
 
 # Dataset
-dataset/
 processed/
 reports/
 
