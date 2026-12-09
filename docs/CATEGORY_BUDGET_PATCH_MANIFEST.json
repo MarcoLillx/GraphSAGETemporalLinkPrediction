@@ -1,0 +1,15 @@
+{
+  "patch": "step11_candidate_category_budget",
+  "expected_previous_sha256_metrics.py": "9524ba5cc2d41ad05ca55065a357232fb450e02370b106965fb5f46d12f1ec9",
+  "changed": [
+    "graphsage/metrics.py"
+  ],
+  "added": [
+    "docs/CATEGORY_BUDGET_VALIDATION.md",
+    "docs/CATEGORY_BUDGET_PATCH_MANIFEST.json"
+  ],
+  "checkpoint_changes": false,
+  "training_changes": false,
+  "test_transition_read": false,
+  "new_sha256_metrics.py": "a4a4755093203f022e93701f94d5e07df18512f2d27d12bcfd603f3c6669c2bc"
+}

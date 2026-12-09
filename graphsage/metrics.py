@@ -1172,6 +1172,390 @@ def _ranking_self_test() -> None:
     print('[OK] Ranking: candidati diretti, AP esatta, AP@K, P@K, cohort deterministica')
 
 
+
+# --- Fixed-quota, label-blind link selection for validation network generation. ---
+# Scores are evaluated on every admissible pair using the *existing* model.
+# This changes only WHICH edges are selected for the generated network;
+# source-wise AP/MAP of the model do NOT change.
+
+_BUDGET_CATEGORIES = ('old->new', 'new->old', 'new->new')
+
+
+def _candidate_category_counts(mask: np.ndarray) -> dict[str, int]:
+    nnew = int(np.count_nonzero(mask))
+    nold = len(mask) - nnew
+    return {'old->new': nold * nnew,
+            'new->old': nnew * nold,
+            'new->new': nnew * (nnew - 1)}
+
+
+def _proportional_category_budgets(candidate_counts: dict[str, int], budget: int) -> dict[str, int]:
+    """Largest-remainder apportionment, ties by fixed public category order.
+
+    Depends ONLY on admissible graph sizes, not on positive edge labels.
+    """
+    if type(budget) is not int or budget < 1:
+        raise ValueError('Budget archi non valido')
+    counts = [int(candidate_counts[c]) for c in _BUDGET_CATEGORIES]
+    if any(v < 0 for v in counts) or sum(counts) < budget:
+        raise ValueError('Budget superiore ai candidati ammissibili')
+    total = sum(counts)
+    floors = [(budget * v) // total for v in counts]
+    # Compare exact integer remainders: never rely on floating point rounding.
+    remain = budget - sum(floors)
+    remainders = [(budget * v) % total for v in counts]
+    for i in sorted(range(len(counts)), key=lambda idx: (-remainders[idx], idx))[:remain]:
+        floors[i] += 1
+    assert sum(floors) == budget and all(floors[i] <= counts[i] for i in range(len(counts)))
+    return dict(zip(_BUDGET_CATEGORIES, floors))
+
+
+def _offer_category_heap(heap: list[tuple[float, int, int]], capacity: int,
+                         scores: np.ndarray, source: int, targets: np.ndarray) -> None:
+    """Stream exact top-K, deterministic ties: smaller source/target wins."""
+    import heapq
+    if capacity == 0 or len(scores) == 0:
+        return
+    if len(scores) != len(targets) or not np.isfinite(scores).all():
+        raise ValueError('Score di categoria non finiti o non allineati')
+    if len(heap) == capacity:
+        # Scores equal to the current minimum cannot beat its earlier source;
+        # the caller scans sources and targets in ascending index order.
+        indices = np.flatnonzero(scores > heap[0][0])
+    else:
+        indices = np.arange(len(scores))
+    if len(indices) == 0:
+        return
+    # Do not iterate over 20K targets when the heap only needs a small number.
+    # Full lexsort here ensures exact, deterministic selection even for ties.
+    indices = indices[np.lexsort((targets[indices], -scores[indices]))]
+    for idx in indices:
+        item = (float(scores[idx]), -int(source), -int(targets[idx]))
+        if len(heap) < capacity:
+            heapq.heappush(heap, item)
+        elif item > heap[0]:
+            heapq.heapreplace(heap, item)
+        else:
+            # Sorted by descending scores and ascending target. Every later
+            # candidate in this source is no better than the heap minimum.
+            break
+
+
+def _read_verified_ranking_reference(args, folder, data, counts: dict[str, int]) -> tuple[dict, dict]:
+    """Verify historical full-rank outputs, before reusing them as the baseline."""
+    import csv
+    import hashlib
+    import json
+    from .utils import sha256
+    path = args.ranking_report
+    if path is None or not path.is_file():
+        raise ValueError('--category-budget-validation richiede --ranking-report esistente')
+    if args.popularity_checkpoint is None or not args.popularity_checkpoint.is_file():
+        raise ValueError('--category-budget-validation richiede --popularity-checkpoint esistente')
+    report = json.loads(path.read_text(encoding='utf-8'))
+    n = data.bundle.num_nodes
+    sources_digest = hashlib.sha256(np.arange(n,dtype=np.int64).tobytes()).hexdigest()
+    if (report.get('transition') != '2024__to__Jan-Jul_25'
+            or report.get('selected_sources') != n
+            or report.get('sources_selection') != 'all'
+            or report.get('selected_source_indices_sha256') != sources_digest
+            or report.get('all_candidate_pairs') != sum(counts.values())
+            or report.get('top_links_budget') != args.top_links
+            or report.get('seed') != args.seed
+            or report.get('actual_ground_truth_positive_count') != len(data.positive_set)):
+        raise ValueError('Ranking precedente con split/coorte/budget/seed non compatibili')
+    for name in ('inference-G.json','inference-id_map.json','inference-feats.npy',
+                 'positive_edges.edg','metadata.json'):
+        if report['input_sha256'].get(name) != sha256(folder/name):
+            raise ValueError(f'Input differente rispetto al ranking precedente: {name}')
+    models = report.get('models', {})
+    if models.get('graphsage_popularity',{}).get('checkpoint_sha256') != sha256(args.popularity_checkpoint):
+        raise ValueError('Il checkpoint popolarita non coincide con quello del ranking precedente')
+    if report.get('network_properties') is not True and args.network_properties:
+        raise ValueError('Per confrontare topologia occorre un ranking-report con network_properties=true')
+    old_top = {}
+    for mt in ('graphsage','features_only','graphsage_popularity'):
+        if mt not in models:
+            raise ValueError(f'Manca il modello {mt} nel ranking-report')
+        summary = models[mt]['ranking_metrics']
+        if (summary['candidate_pairs_scored'] != sum(counts.values())
+                or summary['global_top_links_returned'] != args.top_links):
+            raise ValueError(f'Il ranking precedente di {mt} non e completo')
+        top_file = path.parent/mt/'top_predictions.csv'
+        if not top_file.is_file():
+            raise FileNotFoundError(f'Manca il file delle predizioni precedenti: {top_file}')
+        rows = []
+        seen = set()
+        by_category = {c:0 for c in _BUDGET_CATEGORIES}
+        observed_by_category = {c:0 for c in _BUDGET_CATEGORIES}
+        previous_key = None
+        with top_file.open(encoding='utf-8-sig', newline='') as f:
+            for i, row in enumerate(csv.DictReader(f),1):
+                src,tgt = int(row['source_index']),int(row['target_index'])
+                if not 0 <= src < n or not 0 <= tgt < n or src == tgt:
+                    raise ValueError(f'ID nodo non valido nel ranking {mt}')
+                cat = _category_label(src,tgt,data.new_mask)
+                if cat not in counts or row['category'] != cat:
+                    raise ValueError(f'Categoria incoerente nel ranking {mt}')
+                if (src,tgt) in seen or int(row['rank_global']) != i:
+                    raise ValueError(f'Duplicati/rank non ordinati nel ranking {mt}')
+                seen.add((src,tgt))
+                logit = float(row['logit'])
+                key = (logit,-src,-tgt)
+                if not np.isfinite(logit) or (previous_key is not None and key > previous_key):
+                    raise ValueError(f'Score non ordinati nel ranking {mt}')
+                previous_key = key
+                observed = str(row['observed_in_validation']).lower() == 'true'
+                if observed != ((src,tgt) in data.positive_set):
+                    raise ValueError(f'Ground truth non corrispondente al ranking {mt}')
+                by_category[cat] += 1
+                observed_by_category[cat] += int(observed)
+                rows.append((src,tgt))
+        if len(rows) != args.top_links:
+            raise ValueError(f'Ranking precedente incompleto: {mt}')
+        if (sum(observed_by_category.values()) != summary['global_top_links_true_positives']
+                or any(by_category[c] != summary[f'global_top_links_{c}_selected']
+                       or observed_by_category[c] != summary[f'global_top_links_{c}_observed']
+                       for c in _BUDGET_CATEGORIES)):
+            raise ValueError(f'Riepilogo del ranking {mt} incoerente con gli archi')
+        old_top[mt] = {'pairs':rows,'top_file':top_file,'top_file_sha256':sha256(top_file),
+                       'per_category':by_category,'correct_per_category':observed_by_category}
+    return report,old_top
+
+
+def _category_budget_validation(args) -> None:
+    """Exact label-blind fixed-quota top-L for the already validated checkpoint.
+
+    Re-scores GraphSAGE+popularity once. Historic global rank is re-used from
+    a hash-verified FULL validation report; no model is trained or updated.
+    """
+    from pathlib import Path
+    import hashlib
+    import platform
+    import heapq
+    import torch
+    from .minibatch import load_transition
+    from .supervised_train import VALIDATION_TRANSITION, resolve_device
+    from .aggregators import build_mean_neighborhoods
+    from .utils import (sha256,write_json,write_csv,prediction_figure,
+                        top_scores_figure,directed_network_properties)
+
+    if args.max_sources != 0:
+        raise ValueError('La selezione per budget di categoria richiede --max-sources 0')
+    if args.top_links < 1 or args.batch_size < 1 or args.path_sources < 1:
+        raise ValueError('--top-links, --batch-size e --path-sources devono essere positivi')
+    if args.reference_ranking_report is not None:
+        raise ValueError('Usare --ranking-report, non --reference-ranking-report, in questa modalita')
+    if args.output_dir.exists() and any(args.output_dir.iterdir()) and not args.overwrite:
+        raise FileExistsError('Directory output non vuota: specificare nuova --output-dir o --overwrite')
+    device = resolve_device(args.device)
+    folder = args.data_root/'transitions'/VALIDATION_TRANSITION
+    print(f'[VALIDATION ONLY] Quota per categorie; transizione: {folder}')
+    data = load_transition(folder)
+    mask = data.new_mask
+    counts = _candidate_category_counts(mask)
+    quotas = _proportional_category_budgets(counts,args.top_links)
+    print(f'[BUDGET] {quotas} (dalle sole numerosita dei candidati, senza label)')
+    report,old_top = _read_verified_ranking_reference(args,folder,data,counts)
+    print('[RIUSO] Ranking globale completo precedente verificato: 3 modelli, top-K e input coerenti')
+    if args.network_properties:
+        for row in report.get('network_property_rows',[]):
+            if (row['seed'] != args.seed
+                    or row['shortest_path_sampled_sources'] != min(args.path_sources,row['largest_weak_component_nodes'])):
+                raise ValueError('Stime topologiche precedenti usano seed/numero BFS differenti')
+        expected = {'history','actual_validation','predicted_graphsage',
+                    'predicted_features_only','predicted_graphsage_popularity'}
+        if {r['graph'] for r in report['network_property_rows']} != expected:
+            raise ValueError('Righe topologiche preesistenti mancanti o non confrontabili')
+    net,ck,mt,mu,std = _model_from_checkpoint(args.popularity_checkpoint,device)
+    if mt != 'graphsage_popularity':
+        raise ValueError('Il checkpoint scelto non e GraphSAGE + Popolarita')
+    features = (data.bundle.x.to(device) - mu)/std
+    neighbors = build_mean_neighborhoods(data.bundle.edge_index, data.bundle.num_nodes,
+                   direction=ck['model_config']['direction'],device=device)
+    prior = _ranking_target_popularity(data,net,device)
+    old_targets = np.flatnonzero(~mask).astype(np.int64)
+    new_targets = np.flatnonzero(mask).astype(np.int64)
+    heaps = {cat:[] for cat in _BUDGET_CATEGORIES}
+    candidate_count = 0
+    with torch.inference_mode():
+        embeddings = net.encode(features,neighbors)
+        for src in range(data.bundle.num_nodes):
+            # No future labels are inspected at any point in this loop.
+            categories = ([('old->new',new_targets)] if not mask[src]
+                          else [('new->old',old_targets),
+                                ('new->new',new_targets[new_targets != src])])
+            for cat,targets in categories:
+                cap = quotas[cat]
+                for i in range(0,len(targets),args.batch_size):
+                    subset = targets[i:i+args.batch_size]
+                    pairs = torch.empty((len(subset),2),dtype=torch.long,device=device)
+                    pairs[:,0] = src
+                    pairs[:,1] = torch.as_tensor(subset,dtype=torch.long,device=device)
+                    scores = _score_ranking_logits(net,embeddings,pairs,prior).cpu().numpy()
+                    candidate_count += len(subset)
+                    _offer_category_heap(heaps[cat],cap,scores,src,subset)
+            if (src+1) % 1000 == 0 or src+1 == data.bundle.num_nodes:
+                print(f'[QUOTA] sorgenti {src+1:,}/{data.bundle.num_nodes:,}, coppie {candidate_count:,}')
+    if candidate_count != sum(counts.values()):
+        raise AssertionError('Spazio candidato valutato incompleto')
+    for cat in _BUDGET_CATEGORIES:
+        if len(heaps[cat]) != quotas[cat]:
+            raise AssertionError(f'Quota {cat} non raggiunta')
+    chosen = []
+    for cat in _BUDGET_CATEGORIES:
+        for i,(score,minus_src,minus_tgt) in enumerate(sorted(heaps[cat],reverse=True),1):
+            chosen.append((score,minus_src,minus_tgt,cat,i))
+    chosen.sort(key=lambda t:(t[0],t[1],t[2]),reverse=True)
+    selected_rows = []
+    for i,(logit,ms,mtgt,cat,rank_within) in enumerate(chosen,1):
+        src,tgt=-ms,-mtgt
+        selected_rows.append({
+            'rank_global':i,'rank_within_category':rank_within,
+            'source_index':src,'target_index':tgt,
+            'source_id':data.bundle.node_ids[src], 'target_id':data.bundle.node_ids[tgt],
+            'source_new':bool(mask[src]),'target_new':bool(mask[tgt]),
+            'category':cat,'logit':logit,
+            'score':float(1.0/(1.0+np.exp(-np.clip(logit,-80,80)))),
+            'observed_in_validation':(src,tgt) in data.positive_set,
+        })
+    if len(selected_rows)!=args.top_links or len({(r['source_index'],r['target_index']) for r in selected_rows})!=args.top_links:
+        raise AssertionError('Duplicati o archi mancanti nella selezione per categorie')
+    total_hits = sum(r['observed_in_validation'] for r in selected_rows)
+    positives = len(data.positive_set)
+    strategy_rows = []
+    for key in ('graphsage','features_only','graphsage_popularity'):
+        metric = report['models'][key]['ranking_metrics']
+        strategy_rows.append({'strategy':f'global_{key}', 'model_type':key,
+            'selected_edges':args.top_links,
+            'hits':metric['global_top_links_true_positives'],
+            'precision':metric['global_precision_at_top_links'],
+            'recall':metric['global_recall_at_top_links_cohort'],
+            'map_full_destinations':metric['map_full_destinations'],
+            **{f'selected_{c}':old_top[key]['per_category'][c] for c in _BUDGET_CATEGORIES},
+            **{f'hits_{c}':old_top[key]['correct_per_category'][c] for c in _BUDGET_CATEGORIES}})
+    pmetric=report['models']['graphsage_popularity']['ranking_metrics']
+    quota_row={'strategy':'candidate_proportional_graphsage_popularity',
+        'model_type':'graphsage_popularity','selected_edges':args.top_links,
+        'hits':total_hits,'precision':total_hits/args.top_links,
+        'recall':total_hits/positives,
+        'map_full_destinations':pmetric['map_full_destinations'],
+        **{f'selected_{c}':quotas[c] for c in _BUDGET_CATEGORIES},
+        **{f'hits_{c}':sum(bool(r['observed_in_validation']) for r in selected_rows if r['category']==c)
+           for c in _BUDGET_CATEGORIES}}
+    strategy_rows.append(quota_row)
+    by_cat = []
+    for c in _BUDGET_CATEGORIES:
+        actual = sum(1 for (src,tgt) in data.positive_set if _category_label(src,tgt,mask)==c)
+        by_cat.append({'category':c, 'eligible_candidates':counts[c],
+                       'precommitted_quota':quotas[c],
+                       'true_positives_validation_evaluation_only':actual,
+                       'global_selected':old_top['graphsage_popularity']['per_category'][c],
+                       'global_hits':old_top['graphsage_popularity']['correct_per_category'][c],
+                       'quota_selected':quotas[c], 'quota_hits':quota_row[f'hits_{c}'],
+                       'quota_precision':(quota_row[f'hits_{c}']/quotas[c] if quotas[c] else None),
+                       'quota_recall':(quota_row[f'hits_{c}']/actual if actual else None)})
+    output = args.output_dir
+    selected_dir = output/'candidate_proportional_graphsage_popularity'
+    selected_dir.mkdir(parents=True,exist_ok=True)
+    top_columns = ['rank_global','rank_within_category','source_index','target_index','source_id','target_id',
+                   'source_new','target_new','category','logit','score','observed_in_validation']
+    write_csv(selected_dir/'top_predictions.csv',selected_rows,top_columns)
+    write_csv(output/'strategy_comparison.csv',strategy_rows,list(strategy_rows[0]))
+    write_csv(output/'category_comparison.csv',by_cat,list(by_cat[0]))
+    if not args.no_plots:
+        # A mixed preview across all three categories, not just 16 highest
+        # score (which could all belong to a single category).
+        mixed=[]
+        for cat in _BUDGET_CATEGORIES:
+            mixed.extend([r for r in selected_rows if r['category']==cat][:6])
+        prediction_figure(mixed,selected_dir/'prediction_network_preview.png',
+                          title='Quota proporzionale — tre categorie, validation',seed=args.seed,limit=18)
+        top_scores_figure(mixed,selected_dir/'top_scores_preview.png',
+                          title='Esempi da ciascuna categoria, validation',limit=18)
+    props=[]
+    if args.network_properties:
+        props = [dict(row) for row in report['network_property_rows']]
+        new_edges = data.historical_edges | {(r['source_index'],r['target_index']) for r in selected_rows}
+        print(f'[TOPOLOGIA] category_budget: {len(new_edges):,} archi; Louvain/clustering/BFS')
+        row = directed_network_properties(data.bundle.num_nodes,new_edges,
+                                          path_sources=args.path_sources,seed=args.seed)
+        props.append({'graph':'predicted_graphsage_popularity_category_budget',**row})
+        write_csv(output/'network_properties.csv',props,list(props[0]))
+        write_json(output/'network_properties.json',{
+            'reference':'metriche globali verificate e riusate dal ranking precedente',
+            'note':'32 BFS sulla LCC non orientata; grafo reale piu denso delle reti predette',
+            'rows':props})
+    write_json(output/'experiment.json',{
+        'schema_version':1,'phase':'validation only; test NEVER opened',
+        'method':'candidate-proportional fixed category quotas; model logits unchanged',
+        'selection_uses_future_labels':False,
+        'selection_uses_only':'eligible pair counts from the inference new-node mask and model logits',
+        'evaluation_uses_validation_labels_after_selection':True,
+        'transition':VALIDATION_TRANSITION,
+        'budget':args.top_links,'budget_by_category':quotas,'eligible_by_category':counts,
+        'source_count':data.bundle.num_nodes,'candidate_pairs_scored':candidate_count,
+        'seed':args.seed,'batch_size':args.batch_size,
+        'checkpoint':str(args.popularity_checkpoint),'checkpoint_sha256':sha256(args.popularity_checkpoint),
+        'ranking_reference':str(args.ranking_report),'ranking_reference_sha256':sha256(args.ranking_report),
+        'reference_top_predictions_sha256':{k:v['top_file_sha256'] for k,v in old_top.items()},
+        'input_sha256':{f:sha256(folder/f) for f in (
+            'inference-G.json','inference-id_map.json','inference-feats.npy','positive_edges.edg','metadata.json')},
+        'code_sha256':{name:sha256(Path(__file__).parent/name) for name in (
+            'metrics.py','utils.py','models.py','aggregators.py','prediction.py','minibatch.py')},
+        'environment':{'python':platform.python_version(),'torch':torch.__version__,
+                       'numpy':np.__version__},
+        'strategy_comparison':strategy_rows,
+        'category_comparison':by_cat,
+        'topology_rows':props,
+        'limitations':[
+            'Quota per categoria non e calibrazione degli score e non migliora la MAP per sorgente',
+            'Quota proporzionale ai candidati: criterio strutturale, non necessariamente ottimale',
+            'Le label di validation sono usate SOLO per valutare la selezione, mai per stabilire le quote',
+            'I modelli mantengono le stesse limitazioni cold-start e i medesimi checkpoint',
+            'Confronto topologico con grafo reale influenzato da budget di archi differente',
+            'I link non osservati entro lo snapshot non sono necessariamente falsi per sempre',
+            'Test finale riservato: nessun accesso in questo esperimento',
+        ],
+    })
+    print('[RISULTATO] global_popularity hits=',pmetric['global_top_links_true_positives'],
+          '; category_budget hits=',total_hits,
+          '; budget=',quotas)
+    print(f'[SALVATO] {output}/strategy_comparison.csv, category_comparison.csv, experiment.json')
+    print('[COMPLETATO] Confronto politiche VALIDATION; test finale NON LETTO, nessun training')
+
+
+def _category_budget_self_test() -> None:
+    m=np.array([False,False,True,True])
+    assert _candidate_category_counts(m)=={'old->new':4,'new->old':4,'new->new':2}
+    assert _proportional_category_budgets(_candidate_category_counts(m),5)=={
+        'old->new':2,'new->old':2,'new->new':1}
+    assert _proportional_category_budgets(_candidate_category_counts(m),10)=={
+        'old->new':4,'new->old':4,'new->new':2}
+    try:
+        _proportional_category_budgets(_candidate_category_counts(m),11)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('Deve bloccare budget superiore allo spazio candidato')
+    # Ties must favour the earlier source and then earlier destination.
+    heap=[]
+    _offer_category_heap(heap,2,np.array([1.,1.,0.9]),0,np.array([2,3,4]))
+    _offer_category_heap(heap,2,np.array([1.1,1.]),1,np.array([2,3]))
+    assert sorted(heap,reverse=True)==[(1.1,-1,-2),(1.,0,-2)]
+    # Oracle on a fixed list of scored pairs, including exact ties.
+    from itertools import product
+    rng=np.random.default_rng(42)
+    for cap in (1,2,3,5,8):
+        sample={(s,t):float(rng.choice([-.5,0.,.5,1.])) for s,t in product(range(4),range(3))}
+        heap=[]
+        for s in range(4):
+            _offer_category_heap(heap,cap,np.array([sample[(s,t)] for t in range(3)]),s,np.arange(3))
+        exact=sorted(((v,-s,-t) for (s,t),v in sample.items()),reverse=True)[:cap]
+        assert sorted(heap,reverse=True)==exact
+    print('[OK] Budget categorie: quote label-blind, heap top-K esatto, tie e vincoli')
+
+
 def main() -> None:
     import argparse
     from pathlib import Path
@@ -1180,6 +1564,7 @@ def main() -> None:
     p.add_argument('--self-test',action='store_true')
     p.add_argument('--rank-validation', action='store_true', help='Ranking validation: due checkpoint storici, piu eventuale GraphSAGE+popolarita')
     p.add_argument('--diagnose-validation', action='store_true', help='Diagnosi per categoria, baseline casuale/popolarita e logit, SOLO validation')
+    p.add_argument('--category-budget-validation', action='store_true', help='Confronta global top-L con quota per categoria, SOLO validation')
     p.add_argument('--graphsage-checkpoint',type=Path,
                    default=PROJECT_ROOT/'reports'/'training_full'/'graphsage_mean_temporal.pt')
     p.add_argument('--baseline-checkpoint',type=Path,
@@ -1210,18 +1595,21 @@ def main() -> None:
         _self_test()
         _ranking_self_test()
         _diagnostic_self_test()
+        _category_budget_self_test()
         return
     if args.reference_ranking_report is not None and args.diagnose_validation:
         p.error('--reference-ranking-report vale solo per --rank-validation')
-    if args.rank_validation and args.diagnose_validation:
-        p.error('Usare --rank-validation OPPURE --diagnose-validation')
-    if not args.rank_validation and not args.diagnose_validation:
+    if sum((args.rank_validation,args.diagnose_validation,args.category_budget_validation)) > 1:
+        p.error('Usare solo una fra --rank-validation, --diagnose-validation, --category-budget-validation')
+    if not any((args.rank_validation,args.diagnose_validation,args.category_budget_validation)):
         p.print_help();return
     try:
         args.ks=tuple(int(x) for x in args.ks.split(','))
     except ValueError as exc:
         p.error('--ks deve essere una lista di interi, es. 10,50,100')
-    if args.diagnose_validation:
+    if args.category_budget_validation:
+        _category_budget_validation(args)
+    elif args.diagnose_validation:
         _validation_diagnostics(args)
     else:
         _validation_ranking(args)
