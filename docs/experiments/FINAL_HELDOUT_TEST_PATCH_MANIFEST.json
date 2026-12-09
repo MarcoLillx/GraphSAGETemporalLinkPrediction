@@ -1,0 +1,28 @@
+{
+  "step": "12",
+  "purpose": "preflight Stage 4 e una sola valutazione holdout del test temporale",
+  "previous_metrics_sha256": "a4a4755093203f022e93701f94d5e07df18512f2d27d12bcfd603f3c6669c2bc",
+  "updated_metrics_sha256": "30dd392d3bf681d313ec05105b1c99ef3f496fdad2240ed1c17db7b9b665b32d",
+  "checkpoint_graphsage_popularity_final_sha256_checked": "27ba5611aa95bddf41859c078d9b1187fd862e4f0dff743df75530a3454c610f",
+  "files_replaced": [
+    "graphsage/metrics.py"
+  ],
+  "files_added": [
+    "docs/FINAL_HELDOUT_TEST_PROTOCOL.md",
+    "docs/FINAL_HELDOUT_TEST_PATCH_MANIFEST.json"
+  ],
+  "models_unchanged": true,
+  "trainers_unchanged": true,
+  "checkpoints_unchanged": true,
+  "data_unchanged": true,
+  "holdout_test_data_read_for_patch": false,
+  "self_tests": [
+    "metrics self-test",
+    "stage4 checkpoint with weights_only=True",
+    "tiny directed test evaluator",
+    "synthetic coordinator dry-run",
+    "test preflight prevents test loader"
+  ],
+  "tested_local_environment": "Python3 with torch CPU; not the user CUDA computer",
+  "note": "Non interpreta le metriche bilanciate come prestazioni candidate-complete. Prima il preflight, poi test una volta sola."
+}

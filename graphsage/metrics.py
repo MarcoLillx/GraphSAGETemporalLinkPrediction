@@ -189,7 +189,7 @@ def _rank_source(targets: np.ndarray, scores: np.ndarray,
     """Exact AP for one source, all eligible candidates; deterministic ties."""
     if len(targets) != len(scores) or not np.isfinite(scores).all():
         raise ValueError('Score candidati non finiti o non allineati')
-    if any(int(t) not in set(targets.tolist()) for t in positive_targets):
+    if positive_targets and not positive_targets.issubset(set(targets.tolist())):
         raise ValueError('Ground truth contiene destinatari non ammissibili')
     order = np.lexsort((targets, -scores))
     positives = np.isin(targets[order], np.fromiter(positive_targets, dtype=np.int64))
@@ -245,7 +245,7 @@ def _source_positive_index(positive_pairs) -> dict[int, set[int]]:
     return result
 
 
-def _model_from_checkpoint(path, device):
+def _model_from_checkpoint(path, device, *, phase: str = 'validation'):
     """Only load trusted local project checkpoints, using safe weight-only IO."""
     from pathlib import Path
     import torch
@@ -255,10 +255,26 @@ def _model_from_checkpoint(path, device):
     ck = torch.load(path, map_location='cpu', weights_only=True)
     if not isinstance(ck, dict):
         raise ValueError('Checkpoint non e un dizionario')
-    if ck.get('training_transitions') != list(TRAIN_TRANSITIONS):
-        raise ValueError('Checkpoint con transizioni di training incompatibili')
-    if ck.get('validation_transition') != VALIDATION_TRANSITION or ck.get('test_transition') != TEST_TRANSITION:
-        raise ValueError('Checkpoint con split non corrispondenti')
+    if phase == 'validation':
+        train_expected = list(TRAIN_TRANSITIONS)
+        val_expected = VALIDATION_TRANSITION
+        if ck.get('rolling_stage') not in (None, 3):
+            raise ValueError('La validation richiede checkpoint Stage 3, non il refit')
+    elif phase == 'final_test':
+        train_expected = [*TRAIN_TRANSITIONS, VALIDATION_TRANSITION]
+        val_expected = None
+        if (ck.get('rolling_stage') != 4
+                or ck.get('rolling_protocol') != 'expanding_window_from_scratch'
+                or ck.get('threshold_from_validation') is not None):
+            raise ValueError('TEST: richiesto checkpoint stage 4, senza threshold della validation')
+        if ck.get('seed') != 42:
+            raise ValueError('TEST: seed del refit differente da 42')
+    else:
+        raise ValueError('Fase del checkpoint sconosciuta')
+    if ck.get('training_transitions') != train_expected:
+        raise ValueError(f'Checkpoint con transizioni incompatibili per {phase}')
+    if ck.get('validation_transition') != val_expected or ck.get('test_transition') != TEST_TRANSITION:
+        raise ValueError(f'Checkpoint con split incompatibile per {phase}')
     cfg = ck['model_config']
     mt = ck.get('model_type', cfg.get('model_type', 'graphsage'))
     kwargs = dict(input_dim=int(cfg['input_dim']),hidden_dim=int(cfg['hidden_dim']),
@@ -315,7 +331,9 @@ def _optional_checkpoint_map(args) -> dict:
 def _evaluate_ranking_model(data, checkpoint_path, sources: np.ndarray,
                             *, device, ks: tuple[int,...], top_links: int,
                             batch_size: int, seed: int,
-                            output_folder, plot: bool) -> dict:
+                            output_folder, plot: bool,
+                            phase: str = 'validation',
+                            collect_categories: bool = False) -> dict:
     import heapq
     import torch
     from .aggregators import build_mean_neighborhoods
@@ -324,7 +342,7 @@ def _evaluate_ranking_model(data, checkpoint_path, sources: np.ndarray,
     from pathlib import Path
 
     output_folder = Path(output_folder)
-    net, ck, mt, mu, std = _model_from_checkpoint(checkpoint_path, device)
+    net, ck, mt, mu, std = _model_from_checkpoint(checkpoint_path, device, phase=phase)
     data_bundle: GraphBundle = data.bundle
     features = (data_bundle.x.to(device) - mu) / std
     neighborhoods = (build_mean_neighborhoods(data_bundle.edge_index, data_bundle.num_nodes,
@@ -336,6 +354,7 @@ def _evaluate_ranking_model(data, checkpoint_path, sources: np.ndarray,
     positive_by_source = _source_positive_index(data.positive_pairs)
     prior = _ranking_target_popularity(data, net, device)
     per_source: list[dict] = []
+    category_rows: list[dict] = []
     heap: list[tuple[float,int,int]] = []
     count_candidates = 0
     n = len(sources)
@@ -363,6 +382,25 @@ def _evaluate_ranking_model(data, checkpoint_path, sources: np.ndarray,
             summary['source_new'] = bool(mask[source])
             summary['source_id'] = data_bundle.node_ids[source]
             per_source.append(summary)
+            if collect_categories:
+                # Restrict the already complete source ranking to each category.
+                # No additional scoring, no sampled negatives.
+                full_rank_targets = targets[order]
+                for cat, cat_targets in _category_targets(source, mask,
+                        np.flatnonzero(~mask), new_targets):
+                    if not len(cat_targets):
+                        continue
+                    is_cat = np.isin(full_rank_targets, cat_targets, assume_unique=True)
+                    cat_rank_targets = full_rank_targets[is_cat]
+                    cat_order = np.searchsorted(cat_targets, cat_rank_targets)
+                    true_targets = positive_by_source.get(source, set())
+                    cat_true = {int(t) for t in true_targets
+                                if (bool(mask[int(t)]) == cat.endswith('new'))}
+                    cat_metrics = _category_ranking_summary(
+                        cat_targets, cat_order, cat_true, ks)
+                    category_rows.append({'model':mt,'category':cat,
+                        'source_index':source,'source_id':data_bundle.node_ids[source],
+                        **cat_metrics})
             count_candidates += m
             # Exact top-L over selected source cohort: every target for every selected
             # source is ranked; the best L for each source suffice for global top-L.
@@ -381,6 +419,7 @@ def _evaluate_ranking_model(data, checkpoint_path, sources: np.ndarray,
                 print(f'[{mt}] sorgenti {position+1:,}/{n:,}, coppie {count_candidates:,}')
     top = sorted(heap, reverse=True)
     top_rows = []
+    label_key = 'observed_in_test' if phase == 'final_test' else 'observed_in_validation'
     for rank, (raw_logit, minus_src, minus_tgt) in enumerate(top, 1):
         src,tgt = -minus_src,-minus_tgt
         top_rows.append({
@@ -389,11 +428,11 @@ def _evaluate_ranking_model(data, checkpoint_path, sources: np.ndarray,
             'source_new':bool(mask[src]),'target_new':bool(mask[tgt]),
             'category':_category_label(src,tgt,mask),
             'logit':raw_logit, 'score':float(1.0 / (1.0 + np.exp(-np.clip(raw_logit,-80,80)))),
-            'observed_in_validation':(src,tgt) in data.positive_set,
+            label_key:(src,tgt) in data.positive_set,
         })
     positives_cohort = sum(len(positive_by_source.get(int(u),set())) for u in sources)
     positive_rows = [r for r in per_source if r['positives']]
-    total_hits = sum(int(r['observed_in_validation']) for r in top_rows)
+    total_hits = sum(int(r[label_key]) for r in top_rows)
     metrics = {
         'map_full_destinations': float(np.mean([r['ap_full'] for r in positive_rows])) if positive_rows else None,
         'positive_sources':len(positive_rows),'sources_evaluated':len(sources),
@@ -412,35 +451,53 @@ def _evaluate_ranking_model(data, checkpoint_path, sources: np.ndarray,
         metrics[f'recall_at_{k}_macro_positive_sources'] = (float(np.mean([r[f'recall_at_{k}'] for r in positive_rows]))
                                                         if positive_rows else None)
         metrics[f'hits_at_{k}_all_sources'] = sum(r[f'hits_at_{k}'] for r in per_source)
+    if phase == 'final_test':
+        # Fixed global link budget F1: TP, FP=top_links-TP, FN=observed-TP.
+        metrics['global_f1_at_top_links'] = (
+            (2*total_hits)/(len(top_rows)+positives_cohort)
+            if len(top_rows)+positives_cohort else None)
     for cat in ('old->new','new->old','new->new'):
         # Full AP for category-restricted candidate lists is separately measured
         # in a later optional drill-down. Here report outcome of global top-L.
         subset = [r for r in top_rows if r['category'] == cat]
         metrics[f'global_top_links_{cat}_selected'] = len(subset)
-        metrics[f'global_top_links_{cat}_observed'] = sum(r['observed_in_validation'] for r in subset)
+        metrics[f'global_top_links_{cat}_observed'] = sum(r[label_key] for r in subset)
 
     output_folder.mkdir(parents=True,exist_ok=True)
     per_columns = ['source_index','source_id','source_new','positives','candidates','ap_full'] + [
         field for k in ks for field in (f'hits_at_{k}',f'precision_at_{k}',f'recall_at_{k}',f'ap_at_{k}')]
     write_csv(output_folder/'per_source.csv',per_source,per_columns)
     top_columns = ['rank_global','source_index','target_index','source_id','target_id',
-                   'source_new','target_new','category','logit','score','observed_in_validation']
+                   'source_new','target_new','category','logit','score',label_key]
     write_csv(output_folder/'top_predictions.csv',top_rows,top_columns)
     if plot:
-        prediction_figure(top_rows,output_folder/'prediction_network_preview.png',
-                          title=f'{mt} — validation 2024 → Jan–Jul 2025',seed=seed)
-        top_scores_figure(top_rows,output_folder/'top_scores_preview.png',
-                          title=f'{mt} — esempi di link, validation')
+        # The existing plotting utilities use this internal key. Do not write a
+        # misleading validation label into test CSVs.
+        plot_rows = [dict(r,observed_in_validation=r[label_key]) for r in top_rows[:20]]
+        title_period = 'TEST Jan–Jul → Jul 2025' if phase == 'final_test' else 'validation 2024 → Jan–Jul 2025'
+        prediction_figure(plot_rows,output_folder/'prediction_network_preview.png',
+                          title=f'{mt} — {title_period}',seed=seed)
+        top_scores_figure(plot_rows,output_folder/'top_scores_preview.png',
+                          title=f'{mt} — esempi di link, {title_period}')
+    if collect_categories:
+        if phase != 'final_test':
+            raise ValueError('Riepiloghi categoria estesi solo in modalita final_test')
+        columns = list(category_rows[0]) if category_rows else []
+        if columns:
+            write_csv(output_folder/'per_source_category.csv',category_rows,columns)
     summary = {
         'model_type':mt,'checkpoint':str(checkpoint_path),
         'checkpoint_sha256':sha256(checkpoint_path),
         'checkpoint_best_epoch':int(ck['best_epoch']),
-        'checkpoint_threshold_sampled_validation':float(ck['threshold_from_validation']),
+        'checkpoint_threshold_sampled_validation':(
+            float(ck['threshold_from_validation']) if ck['threshold_from_validation'] is not None else None),
         'ranking_metrics':metrics,
         'scope':'FULL all sources' if len(sources)==data_bundle.num_nodes else 'COHORT selected sources; complete destinations per source',
         'ranking_definition':'Rank by raw logits, deterministic ties by ascending target index; full AP per source; macro over sources with >=1 observed positive; AP@k denominator min(k, positives)',
         'eligibility':'directed (u,v), u != v, at least one new user, and all old->old pairs excluded',
-        'ground_truth':'positive_edges.edg of validation ONLY, never added to encoder graph',
+        'ground_truth':('positive_edges.edg of FINAL TEST, only for evaluation, never added to encoder'
+                        if phase == 'final_test' else
+                        'positive_edges.edg of validation ONLY, never added to encoder graph'),
         'limitations':[
             'No timestamps of real follow; first observed in snapshot only',
             'Scores sigmoid not calibrated for real world prevalence',
@@ -449,7 +506,27 @@ def _evaluate_ranking_model(data, checkpoint_path, sources: np.ndarray,
         ],
     }
     write_json(output_folder/'summary.json',summary)
-    return {'metrics':metrics,'summary':summary,'top_rows':top_rows}
+    if collect_categories:
+        by_category = []
+        for cat in _DIAG_CATEGORIES:
+            subset = [r for r in category_rows if r['category'] == cat]
+            nonempty = [r for r in subset if r['positives']]
+            result = {
+                'model':mt,'category':cat,'sources_evaluated':len(subset),
+                'positive_sources':len(nonempty),
+                'eligible_candidates':sum(r['candidates'] for r in subset),
+                'positives_observed':sum(r['positives'] for r in subset),
+                'map_on_positive_sources':float(np.mean([r['ap_full'] for r in nonempty])) if nonempty else None,
+            }
+            for k in ks:
+                result[f'map_at_{k}'] = float(np.mean([r[f'ap_at_{k}'] for r in nonempty])) if nonempty else None
+                result[f'precision_at_{k}_all_sources'] = float(np.mean([r[f'precision_at_{k}'] for r in subset])) if subset else None
+                result[f'recall_at_{k}_positive_sources'] = float(np.mean([r[f'recall_at_{k}'] for r in nonempty])) if nonempty else None
+            by_category.append(result)
+    else:
+        by_category = []
+    return {'metrics':metrics,'summary':summary,'top_rows':top_rows,
+            'category_metrics':by_category}
 
 
 def _verified_previous_rankings(args, folder, sources, all_possible):
@@ -1556,6 +1633,215 @@ def _category_budget_self_test() -> None:
     print('[OK] Budget categorie: quote label-blind, heap top-K esatto, tie e vincoli')
 
 
+
+
+# --- STEP 12: final held-out temporal test, Stage 4 checkpoints only. ---
+# PRE-FLIGHT NEVER READS THE TEST DATA. The actual held-out labels are read
+# only in the explicitly confirmed --test-final mode. Never tune afterwards.
+
+def _final_test_checkpoints(args, device):
+    from .utils import sha256
+    if args.popularity_checkpoint is None:
+        raise ValueError('TEST: specificare --popularity-checkpoint dello stage_04_final_refit')
+    checks = {'graphsage':args.graphsage_checkpoint,
+              'graphsage_popularity':args.popularity_checkpoint}
+    result = {}
+    for mt, path in checks.items():
+        if not path.is_file():
+            raise FileNotFoundError(f'TEST: checkpoint finale assente: {path}')
+        net,ck,actual,mu,std = _model_from_checkpoint(path,device,phase='final_test')
+        if actual != mt:
+            raise ValueError(f'TEST: atteso {mt}, trovato {actual}')
+        selected = {'graphsage':12,'graphsage_popularity':13}[mt]
+        if ck['best_epoch'] != selected:
+            raise ValueError(f'TEST: {mt} non ha {selected} epoche congelate')
+        if (not bool(__import__('torch').isfinite(mu).all().item())
+                or not bool(__import__('torch').isfinite(std).all().item())):
+            raise ValueError('TEST: scaler non finito')
+        result[mt] = {'checkpoint':str(path),'sha256':sha256(path),
+                      'epochs_fixed':ck['best_epoch'],
+                      'normalizer_train_rows':int(ck['normalizer_train_rows']),
+                      'params':sum(p.numel() for p in net.parameters())}
+        del net
+    return checks, result
+
+
+
+
+def _test_final_sampled_diagnostics(data, checkpoints, *, device, seed, batch_size):
+    """Fixed 1:1 diagnostic sample. Never use to tune model/threshold."""
+    import torch
+    from .minibatch import sample_directed_negatives
+    from .aggregators import build_mean_neighborhoods
+    sample = sample_directed_negatives(
+        data, negatives_per_positive=1, seed=seed, max_positives=10000)
+    rows = []
+    for mt,checkpoint in checkpoints.items():
+        net,ck,actual,mu,std=_model_from_checkpoint(checkpoint,device,phase='final_test')
+        if actual!=mt:
+            raise AssertionError('TEST: modello del campione non corrisponde')
+        features=(data.bundle.x.to(device)-mu)/std
+        nb=build_mean_neighborhoods(data.bundle.edge_index,data.bundle.num_nodes,
+                                    direction=ck['model_config']['direction'],device=device)
+        prior=_ranking_target_popularity(data,net,device)
+        values=np.empty(len(sample.labels),dtype=np.float32)
+        with torch.inference_mode():
+            z=net.encode(features,nb)
+            for i in range(0,len(values),batch_size):
+                j=min(i+batch_size,len(values))
+                pairs=sample.pairs[i:j].to(device)
+                values[i:j]=_score_ranking_logits(net,z,pairs,prior).cpu().numpy()
+        report=binary_evaluation(sample.labels.numpy(),values,threshold=0.0,
+            source_indices=sample.pairs[:,0].numpy()).as_dict()
+        rows.append({'model':mt,'sampling':'fixed validation-style balanced 1:1, '
+                     'seed 42, up to 10000 positive labels; NOT real world prevalence',
+                     'threshold_definition':'logit >= 0 (sigmoid >= 0.5), fixed a priori; NOT calibrated',
+                     **report})
+        print(f"[TEST SAMPLED DIAGNOSTIC {mt}] AUC={report['roc_auc_sampled']:.4f}, "
+              f"AP={report['average_precision_sampled']:.4f}, "
+              f"F1@0.5={report['f1_sampled']:.4f}")
+        del net,z,features,nb,prior
+    return rows
+
+
+def _test_final(args, *, preflight: bool) -> None:
+    import hashlib
+    import platform
+    from pathlib import Path
+    import torch
+    from .supervised_train import TEST_TRANSITION, resolve_device
+    from .utils import sha256, write_csv, write_json, directed_network_properties
+    from .minibatch import load_transition
+
+    if args.diagnose_validation or args.rank_validation or args.category_budget_validation:
+        raise ValueError('TEST: non combinare con modalita di validation')
+    if args.reference_ranking_report is not None or args.ranking_report is not None:
+        raise ValueError('TEST: non riusare i risultati della validation')
+    if args.overwrite:
+        raise ValueError('TEST: --overwrite proibito per proteggere la valutazione unica')
+    if args.seed != 42 or args.ks != (10,50,100) or args.batch_size != 8192:
+        raise ValueError('TEST: seed, K e batch-size congelati a 42, 10/50/100, 8192')
+    # The same evaluation budget and topology protocol as the validation.
+    if (args.max_sources != 0 or args.top_links != 100000
+            or not args.network_properties or args.path_sources != 32):
+        raise ValueError('TEST: richiede --max-sources 0 --top-links 100000 '
+                         '--network-properties --path-sources 32')
+    if args.output_dir.exists() and any(args.output_dir.iterdir()):
+        raise FileExistsError('TEST: output non vuoto, impossibile sovrascrivere risultati')
+    if args.device == 'auto':
+        raise ValueError('TEST: specificare esplicitamente --device cuda o cpu')
+    device = resolve_device(args.device)
+    # Stage-4 file checks, no test transition touched.
+    checks,check_manifest = _final_test_checkpoints(args,device)
+    print('[TEST CHECKPOINT] Due refit stage 4, schema/pesi/scaler validi:')
+    for mt,record in check_manifest.items():
+        print(f"  {mt}: epochs={record['epochs_fixed']}; sha256={record['sha256'][:16]}...; "
+              f"scaler_rows={record['normalizer_train_rows']}")
+    if preflight:
+        print('[PRE-FLIGHT OK] Nessuna directory o etichetta del test letta, nessun output scritto')
+        return
+    if not args.confirm_frozen_test:
+        raise ValueError('TEST: manca --confirm-frozen-test, autorizzazione esplicita obbligatoria')
+
+    folder = args.data_root/'transitions'/TEST_TRANSITION
+    print(f'[TEST HOLDOUT UNA SOLA VOLTA] Transizione finale: {folder}')
+    data = load_transition(folder)
+    mask=data.new_mask
+    sources=np.arange(data.bundle.num_nodes,dtype=np.int64)
+    eligible=int(2*int((~mask).sum())*int(mask.sum())+int(mask.sum())*(int(mask.sum())-1))
+    if args.top_links > eligible:
+        raise ValueError('TEST: budget superiore allo spazio dei candidati')
+    print(f'[TEST] {len(sources):,} sorgenti; {eligible:,} candidati; '
+          f'{len(data.positive_set):,} label positive; mai usate nella propagazione')
+    results={}
+    for mt,path in checks.items():
+        r=_evaluate_ranking_model(data,path,sources,device=device,ks=args.ks,
+            top_links=args.top_links,batch_size=args.batch_size,seed=args.seed,
+            output_folder=args.output_dir/mt,plot=not args.no_plots,
+            phase='final_test',collect_categories=True)
+        if (r['summary']['model_type']!=mt
+                or r['metrics']['candidate_pairs_scored']!=eligible
+                or r['metrics']['sources_evaluated']!=len(sources)
+                or len(r['top_rows'])!=args.top_links
+                or sum(cat['eligible_candidates'] for cat in r['category_metrics'])!=eligible
+                or sum(cat['positives_observed'] for cat in r['category_metrics'])!=len(data.positive_set)):
+            raise AssertionError('TEST: modello, budget, categorie o spazio candidati incoerenti')
+        results[mt]=r
+        print(f"[TEST {mt}] MAP={r['metrics']['map_full_destinations']:.8f}; "
+              f"Top-{args.top_links:,} veri={r['metrics']['global_top_links_true_positives']:,}")
+    sampled_rows=_test_final_sampled_diagnostics(data,checks,device=device,
+                                                 seed=args.seed,batch_size=args.batch_size)
+    all_real=data.historical_edges | data.positive_set
+    topology=[]
+    for name,edges in (
+        ('history', data.historical_edges), ('actual_test', all_real),
+        ('predicted_graphsage', data.historical_edges | {
+            (r['source_index'],r['target_index']) for r in results['graphsage']['top_rows']}),
+        ('predicted_graphsage_popularity', data.historical_edges | {
+            (r['source_index'],r['target_index']) for r in results['graphsage_popularity']['top_rows']}),
+    ):
+        print(f'[TOPOLOGIA TEST] {name}: {len(edges):,} archi')
+        props=directed_network_properties(data.bundle.num_nodes,edges,
+                                          path_sources=args.path_sources,seed=args.seed)
+        topology.append({'graph':name,**props})
+    summary_rows=[]
+    category_rows=[]
+    for mt, result in results.items():
+        summary_rows.append({'model':mt,**result['metrics']})
+        category_rows.extend(result['category_metrics'])
+    args.output_dir.mkdir(parents=True,exist_ok=True)
+    write_csv(args.output_dir/'comparison.csv',summary_rows,list(summary_rows[0]))
+    write_csv(args.output_dir/'category_metrics.csv',category_rows,list(category_rows[0]))
+    write_csv(args.output_dir/'sampled_binary_metrics.csv',sampled_rows,list(sampled_rows[0]))
+    write_csv(args.output_dir/'network_properties.csv',topology,list(topology[0]))
+    write_json(args.output_dir/'experiment.json',{
+        'schema_version':1,'phase':'FINAL HELD-OUT TEST, no training or tuning',
+        'transition':TEST_TRANSITION,'confirm_frozen_test':True,
+        'selection_protocol':'global directed logits top-L, no category quotas',
+        'model_selection':'validation 2024__to__Jan-Jul_25 ONLY; frozen before this run',
+        'checkpoint_stage':4,'checkpoint_sha256':check_manifest,
+        'source_indices_sha256':hashlib.sha256(sources.tobytes()).hexdigest(),
+        'sources':len(sources),'candidates_scored_per_model':eligible,
+        'positive_edges':len(data.positive_set),'top_links_budget':args.top_links,
+        'seed':args.seed,'ks':list(args.ks),'batch_size':args.batch_size,
+        'network_properties':True,'path_sources':args.path_sources,
+        'input_sha256':{f:sha256(folder/f) for f in (
+            'inference-G.json','inference-id_map.json','inference-feats.npy',
+            'positive_edges.edg','metadata.json')},
+        'code_sha256':{name:sha256(Path(__file__).parent/name) for name in (
+            'metrics.py','utils.py','models.py','aggregators.py','prediction.py','minibatch.py')},
+        'environment':{'python':platform.python_version(),
+                       'torch':torch.__version__,'numpy':np.__version__},
+        'models':{mt:r['summary'] for mt,r in results.items()},
+        'category_metrics':category_rows,'sampled_binary_metrics':sampled_rows,
+        'network_property_rows':topology,
+        'limitations':[
+            'Test used once after validation-only model selection: never tune after this run',
+            'Link timestamps unavailable: first observed snapshot is not the true follow time',
+            'New users content available from arriving snapshot, but their incoming/outgoing edges hidden',
+            'Ground-truth positives never used in encoder neighborhood or historic target indegree',
+            'MAP is per-source macro over sources with at least one true positive',
+            'Top-100000 global precision/recall/F1 at fixed budget; scores uncalibrated',
+            'Sampled AUC/AP/F1 diagnostics use balanced 1:1 negatives and fixed 0-logit threshold; NOT real world prevalence',
+            'Topology has fewer added edges than observed reality; mean shortest path is sampled undirected LCC',
+            'Unobserved links within this snapshot need not be eternally false',
+        ]})
+    print(f'[SALVATO TEST] {args.output_dir}/comparison.csv, category_metrics.csv, '
+          'sampled_binary_metrics.csv, network_properties.csv, experiment.json')
+    print('[TEST COMPLETATO] Nessun training. Non usare il test per ulteriori modifiche.')
+
+
+def _test_protocol_self_test():
+    # Only metadata/logic: no test paths and no test labels touched.
+    old=['2016-2021__to__2022','2022__to__2023','2023__to__2024']
+    from .supervised_train import TRAIN_TRANSITIONS, VALIDATION_TRANSITION
+    assert list(TRAIN_TRANSITIONS)==old
+    assert VALIDATION_TRANSITION=='2024__to__Jan-Jul_25'
+    assert _candidate_category_counts(np.array([False,False,True,True]))=={
+        'old->new':4,'new->old':4,'new->new':2}
+    print('[OK] Test holdout: split stage 4, nessun test letto, K/budget congelati')
+
+
 def main() -> None:
     import argparse
     from pathlib import Path
@@ -1565,6 +1851,12 @@ def main() -> None:
     p.add_argument('--rank-validation', action='store_true', help='Ranking validation: due checkpoint storici, piu eventuale GraphSAGE+popolarita')
     p.add_argument('--diagnose-validation', action='store_true', help='Diagnosi per categoria, baseline casuale/popolarita e logit, SOLO validation')
     p.add_argument('--category-budget-validation', action='store_true', help='Confronta global top-L con quota per categoria, SOLO validation')
+    p.add_argument('--test-preflight',action='store_true',
+                   help='Stage 4 checkpoint preflight: NON apre file o label del test')
+    p.add_argument('--test-final',action='store_true',
+                   help='Valutazione finale UNA VOLTA su test riservato: SOLO checkpoint stage 4')
+    p.add_argument('--confirm-frozen-test',action='store_true',
+                   help='Conferma esplicita che protocollo e modello sono congelati')
     p.add_argument('--graphsage-checkpoint',type=Path,
                    default=PROJECT_ROOT/'reports'/'training_full'/'graphsage_mean_temporal.pt')
     p.add_argument('--baseline-checkpoint',type=Path,
@@ -1596,18 +1888,23 @@ def main() -> None:
         _ranking_self_test()
         _diagnostic_self_test()
         _category_budget_self_test()
+        _test_protocol_self_test()
         return
     if args.reference_ranking_report is not None and args.diagnose_validation:
         p.error('--reference-ranking-report vale solo per --rank-validation')
-    if sum((args.rank_validation,args.diagnose_validation,args.category_budget_validation)) > 1:
-        p.error('Usare solo una fra --rank-validation, --diagnose-validation, --category-budget-validation')
-    if not any((args.rank_validation,args.diagnose_validation,args.category_budget_validation)):
+    modes=(args.rank_validation,args.diagnose_validation,args.category_budget_validation,
+           args.test_preflight,args.test_final)
+    if sum(modes) > 1:
+        p.error('Specificare una sola modalita di valutazione')
+    if not any(modes):
         p.print_help();return
     try:
         args.ks=tuple(int(x) for x in args.ks.split(','))
     except ValueError as exc:
         p.error('--ks deve essere una lista di interi, es. 10,50,100')
-    if args.category_budget_validation:
+    if args.test_preflight or args.test_final:
+        _test_final(args,preflight=args.test_preflight)
+    elif args.category_budget_validation:
         _category_budget_validation(args)
     elif args.diagnose_validation:
         _validation_diagnostics(args)

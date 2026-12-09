@@ -1,0 +1,23 @@
+{
+  "patch_id": "STEP_12B_PERFORMANCE_HOTFIX",
+  "scope": "single conditional in _rank_source; repeated set construction removed",
+  "previous_metrics_sha256": "30dd392d3bf681d313ec05105b1c99ef3f496fdad2240ed1c17db7b9b665b32d",
+  "new_metrics_sha256": "c02e33ba0ea4e5bf84bce509e7523f4bd47305882a392cfa56454fc1c56e347c",
+  "unchanged": [
+    "candidate eligibility",
+    "scores",
+    "rank/tie handling",
+    "metrics definitions",
+    "checkpoints",
+    "models",
+    "training",
+    "splits",
+    "seed",
+    "top_links",
+    "path_sources",
+    "test holdout data"
+  ],
+  "reason": "The previous any(int(t) not in set(targets.tolist()) for t in positive_targets) constructs a full set for each positive edge. The new condition constructs it once per source and tests the same subset relationship.",
+  "test_data_access": "NONE",
+  "retry_protocol": "Technical restart only; no parameter tuning, retain logs and old partial outputs; use a new report directory"
+}
