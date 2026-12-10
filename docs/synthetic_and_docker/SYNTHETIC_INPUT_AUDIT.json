@@ -1,0 +1,54 @@
+{
+  "scope": "synthetic post batches only; no ground-truth edges",
+  "batches": [
+    {
+      "batch": 0,
+      "file": "batch_0_synthetic.tsv",
+      "sha256": "4ef36169e28a2812300f5165f500802872704bb18d4c820338b862ade6a55c63",
+      "posts": 34902,
+      "unique_users": 9900,
+      "users_seen_in_previous_batches": 0,
+      "users_first_seen": 9900,
+      "distinct_post_ids": 34902,
+      "post_id_overlap_with_previous_batches": 0,
+      "account_post_key_duplicates": 0
+    },
+    {
+      "batch": 1,
+      "file": "batch_1_synthetic.tsv",
+      "sha256": "e9e9bd3081239917ce01596a9ee66d7572599102bfcd868561baa14a0ce98a80",
+      "posts": 34372,
+      "unique_users": 9900,
+      "users_seen_in_previous_batches": 9900,
+      "users_first_seen": 0,
+      "distinct_post_ids": 34372,
+      "post_id_overlap_with_previous_batches": 0,
+      "account_post_key_duplicates": 0
+    },
+    {
+      "batch": 2,
+      "file": "batch_2_synthetic.tsv",
+      "sha256": "cb018e288f5743bc4d2713cfb27f030eddf699457de228d9a442e19e152fd34e",
+      "posts": 34257,
+      "unique_users": 9900,
+      "users_seen_in_previous_batches": 9900,
+      "users_first_seen": 0,
+      "distinct_post_ids": 34257,
+      "post_id_overlap_with_previous_batches": 0,
+      "account_post_key_duplicates": 0
+    }
+  ],
+  "total_posts": 103531,
+  "distinct_users": 9900,
+  "distinct_post_ids": 103531,
+  "users_present_in_all_batches": 9900,
+  "identical_user_sets": true,
+  "pairwise_user_overlap": {
+    "0-1": 9900,
+    "0-2": 9900,
+    "1-2": 9900
+  },
+  "ground_truth_edges_available_in_inputs": false,
+  "cohorts_assigned": false,
+  "note": "Counts only. No account IDs, post texts or other profile attributes are exported."
+}
