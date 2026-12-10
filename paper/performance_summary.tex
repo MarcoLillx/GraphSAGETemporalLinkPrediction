@@ -1,0 +1,36 @@
+\documentclass[12pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[english]{babel}
+\usepackage{lmodern,booktabs,xcolor,geometry,microtype}
+\geometry{margin=2.3cm}
+\definecolor{navy}{HTML}{245E7B}
+\definecolor{muted}{HTML}{52616D}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{8pt}
+\pagestyle{empty}
+\input{tables/random_reference.tex}
+\begin{document}
+{\color{navy}\sffamily\bfseries\large EXPERIMENTAL RESULTS \hfill HELD-OUT TEST}\par
+\vspace{4pt}\hrule\vspace{10pt}
+{\LARGE\bfseries GraphSAGE Temporal Link Prediction}\par
+{\large Performance at a glance}\par
+\textbf{Task.} Rank newly observed directed social-network links involving at least one newly observed user. Compare the direction-aware GraphSAGE reference with the same encoder and a decoder augmented by historical destination in-degree.\par
+\textbf{Test.} January--June 2025 $\to$ July 1--August 2, 2025 (observed post batches, not dated follow events). Both models use the same held-out candidate set and global budget.
+\vspace{6pt}
+\begin{center}
+{\large\color{navy}\bfseries 27,002 users\quad $\vert$\quad 176.3 million pairs}\par
+{\color{muted}116,627 observed positive links; 100,000 selected per model}\par
+\vspace{10pt}
+\renewcommand{\arraystretch}{1.25}
+\small
+\input{tables/main_performance_summary.tex}
+\end{center}
+\vspace{8pt}
+{\large\bfseries Main findings}\par
+\textbf{Ranking.} Full MAP improves by 55.2\%; the popularity variant retrieves 957 additional observed links (714 $\to$ 1,671). Expected random full MAP is \RandomFullMAP{}; the models reach \ReferenceMAPLift{}$\times$ and \PopularityMAPLift{}$\times$ that value. Absolute precision remains low at 1.671\%.\par
+\textbf{Category effects.} The improvement is concentrated in links from newly observed users to historical users; the other two categories do not improve in MAP.\par
+\textbf{Network structure.} Popularity reduces isolation and improves connectivity. The reference model is closer to observed modularity and clustering. Better link retrieval does not guarantee better structural fidelity.
+\vfill
+{\small\color{muted}\textbf{Interpretation.} Full MAP averages per-source average precision over sources with observed positives. Top-100K metrics refer to a single global selection. ROC-AUC and sampled F1 are computed on 10,000 positive and 10,000 negative pairs (F1 at sigmoid 0.5); they are not population-wide metrics. The holdout compares only the two GraphSAGE refits.}
+\end{document}

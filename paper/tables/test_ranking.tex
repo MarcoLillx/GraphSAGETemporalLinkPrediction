@@ -1,0 +1,19 @@
+\begin{table}[htbp]
+\centering
+\small
+\caption{Held-out temporal test. MAP and MAP@K are macro-averaged over positive sources; global precision and recall refer to the Top-100,000 predictions.}
+\label{tab:test-main}
+\begin{tabular}{lrr}
+\toprule
+Metric & GraphSAGE & GraphSAGE + popularity \\
+\midrule
+Full MAP & 0.006695 & 0.010388 \\
+MAP@10 & 0.002520 & 0.009852 \\
+MAP@100 & 0.002198 & 0.005652 \\
+Observed links in global Top-100,000 & 714 & 1671 \\
+Global Top-100,000 precision & 0.714\% & 1.671\% \\
+Global Top-100,000 recall & 0.612\% & 1.433\% \\
+Global Top-100,000 F1 & 0.659\% & 1.543\% \\
+\bottomrule
+\end{tabular}
+\end{table}

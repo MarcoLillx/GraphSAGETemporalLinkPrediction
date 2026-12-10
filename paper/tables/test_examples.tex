@@ -1,0 +1,17 @@
+\begin{table}[!htbp]
+\centering\small
+\caption{Four illustrative predictions for three distinct ordered pairs. From is the follower (source); To is the followed account (target). Rank 1 is the highest-scoring candidate. Yes means present in the final snapshot. All pairs are new-to-old.}
+\label{tab:link-examples}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lllrrc}
+\toprule
+Model & From (follower) & To (followed) & Rank & Score & Observed? \\
+\midrule
+GraphSAGE & New user A & Historical user A & 54 & 0.9550 & Yes \\
+G. + Popularity & New user A & Historical user A & 2 & 0.9746 & Yes \\
+\midrule
+GraphSAGE & New user B & Historical user B & 1 & 0.9567 & No \\
+G. + Popularity & New user C & Historical user A & 1 & 0.9746 & No \\
+\bottomrule
+\end{tabular}
+\end{table}

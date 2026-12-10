@@ -1,0 +1,16 @@
+\begin{tabular}{lrr}
+\toprule
+Metric & GraphSAGE & GraphSAGE + Popularity \\
+\midrule
+\multicolumn{3}{l}{\textit{Complete candidate ranking}} \\
+Full MAP & 0.006695 & \textbf{0.010388} \\
+Observed links (Top-100K) & 714 & \textbf{1,671} \\
+Precision (Top-100K) & 0.714\% & \textbf{1.671\%} \\
+Recall (Top-100K) & 0.612\% & \textbf{1.433\%} \\
+F1-score (Top-100K) & 0.659\% & \textbf{1.543\%} \\
+\midrule
+\multicolumn{3}{l}{\textit{Balanced sample diagnostics}} \\
+ROC-AUC & 0.8691 & \textbf{0.8750} \\
+F1-score & 0.8048 & \textbf{0.8155} \\
+\bottomrule
+\end{tabular}

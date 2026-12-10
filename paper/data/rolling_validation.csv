@@ -1,0 +1,4 @@
+﻿stage,phase,training_transitions,validation_transition,training_snapshots,normalizer_rows,best_epoch,roc_auc_sampled,average_precision_sampled,f1_sampled,test_used
+1,stage_01_2023,2016-2021__to__2022,2022__to__2023,1,14548,20,0.827759315,0.8307369585522729,0.7712127943136384,False
+2,stage_02_2024,2016-2021__to__2022 | 2022__to__2023,2023__to__2024,2,32382,15,0.8540587,0.8459375520290647,0.7899882675009777,False
+3,stage_03_Jan-Jul_25,2016-2021__to__2022 | 2022__to__2023 | 2023__to__2024,2024__to__Jan-Jul_25,3,52580,12,0.825648785,0.8112570782032671,0.7659187937142338,False

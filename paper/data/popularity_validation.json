@@ -1,0 +1,386 @@
+{
+  "schema_version": 3,
+  "model_type": "graphsage_popularity",
+  "rolling_protocol": {
+    "stage": 3,
+    "stage_name": "stage_03_Jan-Jul_25",
+    "training": [
+      "2016-2021__to__2022",
+      "2022__to__2023",
+      "2023__to__2024"
+    ],
+    "validation": "2024__to__Jan-Jul_25",
+    "test": "Jan-Jul_25__to__Jul_25",
+    "test_usage": "never opened",
+    "reinitialized_model_and_optimizer": true,
+    "scaler_fit_on_training_only": true,
+    "no_future_edges_in_aggregation": true,
+    "decoder_popularity_feature": "log1p(target_indegree_from_transition_inference_graph_only)",
+    "negative_sampling": "directed stratified; balanced 1:k; excludes target positive edges",
+    "early_stopping": "validation sampled AUC",
+    "warning": "validation AP/AUC/F1 on sampled negatives, NOT candidate-complete ranking"
+  },
+  "hyperparameters": {
+    "seed": 42,
+    "negatives_per_positive": 1,
+    "train_max_positives": null,
+    "validation_max_positives": 10000,
+    "model_type": "graphsage_popularity",
+    "direction": "inout",
+    "hidden_dim": 128,
+    "embedding_dim": 128,
+    "decoder_hidden_dim": 128,
+    "dropout": 0.1,
+    "batch_size": 4096,
+    "lr": 0.001,
+    "weight_decay": 0.0001,
+    "clip_grad": 1.0,
+    "epochs_max": 20,
+    "patience": 5
+  },
+  "initial_weights_sha256": "2685dbd841aaa45b11ee8cb011bf5ca528a103b91a4d31bd3e21a83e02e4bd60",
+  "normalizer_train_rows": 52580,
+  "best_epoch": 13,
+  "validation_best": {
+    "roc_auc_sampled": 0.834294335,
+    "average_precision_sampled": 0.8235729403657018,
+    "precision_sampled": 0.734679098397755,
+    "recall_sampled": 0.8116,
+    "f1_sampled": 0.7712263030360621,
+    "threshold_from_validation": 0.42917776107788086,
+    "positives": 10000,
+    "negatives": 10000,
+    "sampled_map_mixed_sources": 0.8746208958298904,
+    "sampled_map_num_sources": 1666,
+    "positive_sources": 3847,
+    "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+  },
+  "final_refit_epochs_selected_from_stage3": null,
+  "test": null,
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss_mean_over_transitions": 0.6914520527537746,
+      "val": {
+        "roc_auc_sampled": 0.72878634,
+        "average_precision_sampled": 0.7407251393634009,
+        "precision_sampled": 0.6241014145474221,
+        "recall_sampled": 0.8074,
+        "f1_sampled": 0.7040153463835724,
+        "threshold_from_validation": 0.4761599004268646,
+        "positives": 10000,
+        "negatives": 10000,
+        "sampled_map_mixed_sources": 0.8546520166304775,
+        "sampled_map_num_sources": 1666,
+        "positive_sources": 3847,
+        "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+      }
+    },
+    {
+      "epoch": 2,
+      "train_loss_mean_over_transitions": 0.6720951642316906,
+      "val": {
+        "roc_auc_sampled": 0.76631733,
+        "average_precision_sampled": 0.7772318195651965,
+        "precision_sampled": 0.6937275985663083,
+        "recall_sampled": 0.7742,
+        "f1_sampled": 0.731758034026465,
+        "threshold_from_validation": 0.48405447602272034,
+        "positives": 10000,
+        "negatives": 10000,
+        "sampled_map_mixed_sources": 0.8576732274697942,
+        "sampled_map_num_sources": 1666,
+        "positive_sources": 3847,
+        "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+      }
+    },
+    {
+      "epoch": 3,
+      "train_loss_mean_over_transitions": 0.6542300864939747,
+      "val": {
+        "roc_auc_sampled": 0.784412205,
+        "average_precision_sampled": 0.7953955792400385,
+        "precision_sampled": 0.7192750613554842,
+        "recall_sampled": 0.762,
+        "f1_sampled": 0.7400213654462465,
+        "threshold_from_validation": 0.49194231629371643,
+        "positives": 10000,
+        "negatives": 10000,
+        "sampled_map_mixed_sources": 0.8554709054128787,
+        "sampled_map_num_sources": 1666,
+        "positive_sources": 3847,
+        "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+      }
+    },
+    {
+      "epoch": 4,
+      "train_loss_mean_over_transitions": 0.6336667365852525,
+      "val": {
+        "roc_auc_sampled": 0.794532575,
+        "average_precision_sampled": 0.8030157750379115,
+        "precision_sampled": 0.7253358925143953,
+        "recall_sampled": 0.7558,
+        "f1_sampled": 0.740254652301665,
+        "threshold_from_validation": 0.49370354413986206,
+        "positives": 10000,
+        "negatives": 10000,
+        "sampled_map_mixed_sources": 0.8549667770548345,
+        "sampled_map_num_sources": 1666,
+        "positive_sources": 3847,
+        "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+      }
+    },
+    {
+      "epoch": 5,
+      "train_loss_mean_over_transitions": 0.6088709452609803,
+      "val": {
+        "roc_auc_sampled": 0.803774525,
+        "average_precision_sampled": 0.8058110485514192,
+        "precision_sampled": 0.6992264795826587,
+        "recall_sampled": 0.7774,
+        "f1_sampled": 0.7362439624964485,
+        "threshold_from_validation": 0.4581742584705353,
+        "positives": 10000,
+        "negatives": 10000,
+        "sampled_map_mixed_sources": 0.8575215148316286,
+        "sampled_map_num_sources": 1666,
+        "positive_sources": 3847,
+        "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+      }
+    },
+    {
+      "epoch": 6,
+      "train_loss_mean_over_transitions": 0.5819176211270585,
+      "val": {
+        "roc_auc_sampled": 0.81103421,
+        "average_precision_sampled": 0.8081193504902554,
+        "precision_sampled": 0.669175911251981,
+        "recall_sampled": 0.8445,
+        "f1_sampled": 0.746684350132626,
+        "threshold_from_validation": 0.4123591482639313,
+        "positives": 10000,
+        "negatives": 10000,
+        "sampled_map_mixed_sources": 0.8620368793699723,
+        "sampled_map_num_sources": 1666,
+        "positive_sources": 3847,
+        "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+      }
+    },
+    {
+      "epoch": 7,
+      "train_loss_mean_over_transitions": 0.553806914191212,
+      "val": {
+        "roc_auc_sampled": 0.81574325,
+        "average_precision_sampled": 0.8110082297062808,
+        "precision_sampled": 0.696745057941377,
+        "recall_sampled": 0.8177,
+        "f1_sampled": 0.7523923444976076,
+        "threshold_from_validation": 0.41598644852638245,
+        "positives": 10000,
+        "negatives": 10000,
+        "sampled_map_mixed_sources": 0.8650145206428206,
+        "sampled_map_num_sources": 1666,
+        "positive_sources": 3847,
+        "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+      }
+    },
+    {
+      "epoch": 8,
+      "train_loss_mean_over_transitions": 0.5261613210386638,
+      "val": {
+        "roc_auc_sampled": 0.819096605,
+        "average_precision_sampled": 0.8130423032638459,
+        "precision_sampled": 0.7028537046587588,
+        "recall_sampled": 0.8177,
+        "f1_sampled": 0.7559397245077193,
+        "threshold_from_validation": 0.39742138981819153,
+        "positives": 10000,
+        "negatives": 10000,
+        "sampled_map_mixed_sources": 0.8699489892493499,
+        "sampled_map_num_sources": 1666,
+        "positive_sources": 3847,
+        "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+      }
+    },
+    {
+      "epoch": 9,
+      "train_loss_mean_over_transitions": 0.5022619064212551,
+      "val": {
+        "roc_auc_sampled": 0.823083945,
+        "average_precision_sampled": 0.8158437165368105,
+        "precision_sampled": 0.7082541875323778,
+        "recall_sampled": 0.8203,
+        "f1_sampled": 0.7601705124640904,
+        "threshold_from_validation": 0.3853050172328949,
+        "positives": 10000,
+        "negatives": 10000,
+        "sampled_map_mixed_sources": 0.8724630502017583,
+        "sampled_map_num_sources": 1666,
+        "positive_sources": 3847,
+        "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+      }
+    },
+    {
+      "epoch": 10,
+      "train_loss_mean_over_transitions": 0.4805545182661193,
+      "val": {
+        "roc_auc_sampled": 0.82393377,
+        "average_precision_sampled": 0.8161053874491094,
+        "precision_sampled": 0.7012877703896978,
+        "recall_sampled": 0.8332,
+        "f1_sampled": 0.7615739682829853,
+        "threshold_from_validation": 0.35360994935035706,
+        "positives": 10000,
+        "negatives": 10000,
+        "sampled_map_mixed_sources": 0.8743880247965785,
+        "sampled_map_num_sources": 1666,
+        "positive_sources": 3847,
+        "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+      }
+    },
+    {
+      "epoch": 11,
+      "train_loss_mean_over_transitions": 0.4622249967000307,
+      "val": {
+        "roc_auc_sampled": 0.8273852,
+        "average_precision_sampled": 0.8186744227877238,
+        "precision_sampled": 0.7092834571696985,
+        "recall_sampled": 0.8305,
+        "f1_sampled": 0.7651204569533373,
+        "threshold_from_validation": 0.35992011427879333,
+        "positives": 10000,
+        "negatives": 10000,
+        "sampled_map_mixed_sources": 0.8729812881358404,
+        "sampled_map_num_sources": 1666,
+        "positive_sources": 3847,
+        "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+      }
+    },
+    {
+      "epoch": 12,
+      "train_loss_mean_over_transitions": 0.44504486537995874,
+      "val": {
+        "roc_auc_sampled": 0.830805905,
+        "average_precision_sampled": 0.8206733549388969,
+        "precision_sampled": 0.7120954003407155,
+        "recall_sampled": 0.836,
+        "f1_sampled": 0.7690892364305428,
+        "threshold_from_validation": 0.344231516122818,
+        "positives": 10000,
+        "negatives": 10000,
+        "sampled_map_mixed_sources": 0.8736612586166171,
+        "sampled_map_num_sources": 1666,
+        "positive_sources": 3847,
+        "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+      }
+    },
+    {
+      "epoch": 13,
+      "train_loss_mean_over_transitions": 0.4325490618085634,
+      "val": {
+        "roc_auc_sampled": 0.834294335,
+        "average_precision_sampled": 0.8235729403657018,
+        "precision_sampled": 0.734679098397755,
+        "recall_sampled": 0.8116,
+        "f1_sampled": 0.7712263030360621,
+        "threshold_from_validation": 0.42917776107788086,
+        "positives": 10000,
+        "negatives": 10000,
+        "sampled_map_mixed_sources": 0.8746208958298904,
+        "sampled_map_num_sources": 1666,
+        "positive_sources": 3847,
+        "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+      }
+    },
+    {
+      "epoch": 14,
+      "train_loss_mean_over_transitions": 0.41946171930677,
+      "val": {
+        "roc_auc_sampled": 0.83311411,
+        "average_precision_sampled": 0.8215534485368379,
+        "precision_sampled": 0.7251760563380282,
+        "recall_sampled": 0.8238,
+        "f1_sampled": 0.7713483146067416,
+        "threshold_from_validation": 0.38145336508750916,
+        "positives": 10000,
+        "negatives": 10000,
+        "sampled_map_mixed_sources": 0.8752341378089314,
+        "sampled_map_num_sources": 1666,
+        "positive_sources": 3847,
+        "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+      }
+    },
+    {
+      "epoch": 15,
+      "train_loss_mean_over_transitions": 0.4097683925457474,
+      "val": {
+        "roc_auc_sampled": 0.831152065,
+        "average_precision_sampled": 0.8188243919008511,
+        "precision_sampled": 0.7197352377634558,
+        "recall_sampled": 0.8264,
+        "f1_sampled": 0.7693883251093939,
+        "threshold_from_validation": 0.36979803442955017,
+        "positives": 10000,
+        "negatives": 10000,
+        "sampled_map_mixed_sources": 0.8765135704618221,
+        "sampled_map_num_sources": 1666,
+        "positive_sources": 3847,
+        "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+      }
+    },
+    {
+      "epoch": 16,
+      "train_loss_mean_over_transitions": 0.39876259166183403,
+      "val": {
+        "roc_auc_sampled": 0.8288873,
+        "average_precision_sampled": 0.8162353497870208,
+        "precision_sampled": 0.7187581985133362,
+        "recall_sampled": 0.8219,
+        "f1_sampled": 0.766876603685561,
+        "threshold_from_validation": 0.4213210642337799,
+        "positives": 10000,
+        "negatives": 10000,
+        "sampled_map_mixed_sources": 0.8750022111881148,
+        "sampled_map_num_sources": 1666,
+        "positive_sources": 3847,
+        "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+      }
+    },
+    {
+      "epoch": 17,
+      "train_loss_mean_over_transitions": 0.3840004450748234,
+      "val": {
+        "roc_auc_sampled": 0.82651222,
+        "average_precision_sampled": 0.8137696975849041,
+        "precision_sampled": 0.706598552575564,
+        "recall_sampled": 0.8299,
+        "f1_sampled": 0.7633019084847091,
+        "threshold_from_validation": 0.2970655560493469,
+        "positives": 10000,
+        "negatives": 10000,
+        "sampled_map_mixed_sources": 0.8759467266371916,
+        "sampled_map_num_sources": 1666,
+        "positive_sources": 3847,
+        "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+      }
+    },
+    {
+      "epoch": 18,
+      "train_loss_mean_over_transitions": 0.3790693837952623,
+      "val": {
+        "roc_auc_sampled": 0.821528215,
+        "average_precision_sampled": 0.8093072309987005,
+        "precision_sampled": 0.7249749064695684,
+        "recall_sampled": 0.7945,
+        "f1_sampled": 0.7581468581516294,
+        "threshold_from_validation": 0.3979527950286865,
+        "positives": 10000,
+        "negatives": 10000,
+        "sampled_map_mixed_sources": 0.8765608465842538,
+        "sampled_map_num_sources": 1666,
+        "positive_sources": 3847,
+        "warning": "Metriche su negativi campionati: NON equivalgono a ranking candidate-complete o a precision reale di popolazione"
+      }
+    }
+  ]
+}

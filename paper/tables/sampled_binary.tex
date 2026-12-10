@@ -1,0 +1,17 @@
+\begin{table}[htbp]
+\centering
+\small
+\caption{Balanced 1:1 binary diagnostic with 10,000 positive and 10,000 negative pairs; F1 uses a fixed zero-logit threshold. This does not reflect population prevalence.}
+\label{tab:sampled}
+\begin{tabular}{lrr}
+\toprule
+Sampled metric & GraphSAGE & GraphSAGE + popularity \\
+\midrule
+ROC-AUC & 0.8691 & 0.8750 \\
+Average Precision & 0.8424 & 0.8527 \\
+Precision & 0.7191 & 0.7502 \\
+Recall & 0.9138 & 0.8933 \\
+F1 & 0.8048 & 0.8155 \\
+\bottomrule
+\end{tabular}
+\end{table}

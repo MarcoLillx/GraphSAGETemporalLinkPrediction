@@ -1,0 +1,41 @@
+{
+  "method": "Exact expected AP under uniform random permutations per source; macro average over positive sources. Expected global hits under uniform sampling without replacement.",
+  "input_sha256": {
+    "comparison.csv": "cfec179b305019de6c994514b6b60735961d46334708ec799648c40091443191",
+    "category_metrics.csv": "b4085563fcea51badbd136c9116dac43d7b5cf4ff1e7bcb068a88b633396ae4c"
+  },
+  "groups": [
+    {
+      "source_cohort": "historical",
+      "candidates_per_source": 3490,
+      "positive_sources": 6714,
+      "positive_links": 50831,
+      "expected_map": 0.00438147423455278
+    },
+    {
+      "source_cohort": "new",
+      "candidates_per_source": 27001,
+      "positive_sources": 2593,
+      "positive_links": 65796,
+      "expected_map": 0.0013016741356299728
+    }
+  ],
+  "positive_sources": 9307,
+  "random_expected_full_map": 0.0035234188293194243,
+  "random_expected_global_hits": 66.15619446484797,
+  "random_expected_global_precision": 0.0006615619446484796,
+  "model_results": {
+    "graphsage": {
+      "full_map": 0.00669483534446781,
+      "map_over_chance": 1.9000963747931634,
+      "global_hits": 714,
+      "hits_over_chance": 10.79264014164816
+    },
+    "graphsage_popularity": {
+      "full_map": 0.010388024689935204,
+      "map_over_chance": 2.948279836473977,
+      "global_hits": 1671,
+      "hits_over_chance": 25.258405709655566
+    }
+  }
+}

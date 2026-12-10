@@ -1,0 +1,17 @@
+﻿model,global_rank,source_alias,target_alias,edge_category,score_uncalibrated,observed_within_test_snapshot
+graphsage,54,N_24706,N_07186,new->old,0.9550302508058531,True
+graphsage,116,N_23559,N_07186,new->old,0.9545801414869016,True
+graphsage,248,N_25226,N_07186,new->old,0.9540330702986819,True
+graphsage,354,N_25272,N_07186,new->old,0.9537685538382198,True
+graphsage,1,N_24068,N_22211,new->old,0.9566597915291611,False
+graphsage,2,N_26509,N_22211,new->old,0.9564412376499071,False
+graphsage,3,N_25666,N_22211,new->old,0.9563752258936383,False
+graphsage,5,N_25479,N_22211,new->old,0.9563011885466063,False
+graphsage_popularity,2,N_24706,N_07186,new->old,0.9745591111630282,True
+graphsage_popularity,5,N_25824,N_07186,new->old,0.9744644188071047,True
+graphsage_popularity,21,N_24654,N_07186,new->old,0.9741597034712864,True
+graphsage_popularity,25,N_24653,N_07186,new->old,0.9741264337218772,True
+graphsage_popularity,1,N_24127,N_07186,new->old,0.9745611090948015,False
+graphsage_popularity,3,N_25570,N_07186,new->old,0.974539147101631,False
+graphsage_popularity,4,N_24771,N_07186,new->old,0.9745236668286126,False
+graphsage_popularity,6,N_25734,N_07186,new->old,0.9744158563390258,False

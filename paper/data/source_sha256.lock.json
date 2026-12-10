@@ -1,0 +1,10 @@
+{
+  "description": "SHA-256 of exactly five user-uploaded FINAL held-out reports from 2026-12-09; immutable source snapshot",
+  "files": {
+    "comparison.csv": "cfec179b305019de6c994514b6b60735961d46334708ec799648c40091443191",
+    "category_metrics.csv": "b4085563fcea51badbd136c9116dac43d7b5cf4ff1e7bcb068a88b633396ae4c",
+    "sampled_binary_metrics.csv": "4548c353137a3e5b16e83b906549accdd05780c90bf93b91007bafba063d9d04",
+    "network_properties.csv": "acd4878919d91c5a7cc99a050a5746335ce17dd4d0efbeeae2b92a9f126e7145",
+    "experiment.json": "42f026332103891518ee55edd911f2f72fc53645a81bb6d1dde820315d705897"
+  }
+}

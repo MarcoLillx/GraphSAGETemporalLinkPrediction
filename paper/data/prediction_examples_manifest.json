@@ -1,0 +1,18 @@
+{
+  "purpose": "Illustrate real existing final-test Top-100,000 predictions only",
+  "source_top_predictions_sha256": {
+    "graphsage": "2775332584a75965cd7ac1be41a4f1c3a2e86c185fc66172f577f92fb4cc8d9e",
+    "graphsage_popularity": "016f4571102a9123e4135dfe90fe4cdc510c410caf2e44de0cb6fd86ece1d21f"
+  },
+  "frozen_experiment_sha256": "42f026332103891518ee55edd911f2f72fc53645a81bb6d1dde820315d705897",
+  "selection": "Four earliest global-ranked observed and four earliest unobserved predictions per model, distinct source indices where available",
+  "labels_mean": "Observed means present in the final snapshot, not permanent ground truth",
+  "identifiers": "Only pseudonymized local graph indices exported, not original user IDs",
+  "no_training_or_test_rescoring": true,
+  "outputs_sha256": {
+    "prediction_examples_pseudonymized.csv": "b918b7b8833deb1ab5fce84a5d37ffe65626c2cc2cb175c3e3e9a4502bdd6ed7",
+    "test_examples.tex": "343a66e6b9ce1d768be7ed0e4f2bda42ef01b6cf31194e83aa9041fdb9535fba",
+    "test_link_examples.pdf": "969278305adf7394e949bf696a097bcdfb5e27658605156ae30a0055051d3978",
+    "test_link_examples.png": "c7da5083bc3afe8722890c60ead6c957dbea0286c01a0f04b5ceb8ff23b8e30e"
+  }
+}

@@ -1,0 +1,16 @@
+\begin{table}[htbp]
+\centering
+\scriptsize
+\caption{Topology metrics use the undirected projection; mean path length is estimated from 32 BFS sources in the largest component. Each predicted graph adds 100,000 directed edges.}
+\label{tab:topology}
+\begin{tabular}{lrrrrr}
+\toprule
+Graph & Directed edges & Mean degree & Est. path & Modularity & Clustering \\
+\midrule
+Historical & 704,282 & 52.165 & 3.107 & 0.2718 & 0.0647 \\
+Observed & 820,909 & 60.804 & 3.030 & 0.2751 & 0.0765 \\
+GraphSAGE & 804,282 & 59.572 & 3.092 & 0.3206 & 0.0657 \\
+GraphSAGE + popularity & 804,282 & 59.572 & 3.050 & 0.3440 & 0.1007 \\
+\bottomrule
+\end{tabular}
+\end{table}

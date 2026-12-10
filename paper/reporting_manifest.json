@@ -1,0 +1,54 @@
+{
+  "description": "Reporting-only snapshot: never opens graph data or checkpoints",
+  "source": "Five user-supplied final held-out Step 12B reports",
+  "test_transition": "Jan-Jul_25__to__Jul_25",
+  "training_checkpoint_sha256": {
+    "graphsage": "02f733a546e049511acc9ffddb9da4cdb7180852daaa1f460bbb26e862f1ca48",
+    "graphsage_popularity": "27ba5611aa95bddf41859c078d9b1187fd862e4f0dff743df75530a3454c610f"
+  },
+  "input_sha256": {
+    "category_metrics.csv": "b4085563fcea51badbd136c9116dac43d7b5cf4ff1e7bcb068a88b633396ae4c",
+    "comparison.csv": "cfec179b305019de6c994514b6b60735961d46334708ec799648c40091443191",
+    "experiment.json": "42f026332103891518ee55edd911f2f72fc53645a81bb6d1dde820315d705897",
+    "network_properties.csv": "acd4878919d91c5a7cc99a050a5746335ce17dd4d0efbeeae2b92a9f126e7145",
+    "sampled_binary_metrics.csv": "4548c353137a3e5b16e83b906549accdd05780c90bf93b91007bafba063d9d04",
+    "source_sha256.lock.json": "4379b9c7011d9497d3f180f60cd98401187558a7295a268ca5eaaed58ccbb280"
+  },
+  "generated_sha256": {
+    "figures/architecture_graphsage_directed.pdf": "9a17ff1469b3af31e87bbbdf3076e0077e1b592f68f73a501015108e22c8bc55",
+    "figures/architecture_graphsage_directed.png": "ecb076a96d6698079b99a02233aa8937a7f5f9f47f496b30959220d5f5eb4616",
+    "figures/temporal_protocol_expanding_window.pdf": "b0317609ad65a28c3aa5071c5da239a0e3809670bde44f8f910aa369b7b301e9",
+    "figures/temporal_protocol_expanding_window.png": "502ba8df3e1c2810b37e63fce8d6ed4ccb8d3a734d4b4370d166b75185436900",
+    "figures/test_category_map.pdf": "9c7aa5f6a95eef3fe61291f408a0a53459d84f78695ebe5b269486a9e97019ee",
+    "figures/test_category_map.png": "9d1d0422856908f0a5b39d5e15b3662f24e619812ec6b2df2b38eebf0161eacb",
+    "figures/test_clustering.pdf": "22a78326460af18bf2e4f47d5d515d5c1db108ee13b629d2844f73bd2b9a2447",
+    "figures/test_clustering.png": "4582c4b18ff2c336b274c8211cdccf7db1417c53e6ea1e6a82c4c1226b171dc2",
+    "figures/test_isolates.pdf": "1f8402f57ee36bd0f2e443c5774f7beba82fe1f0342ddddf57935b3ddab232a1",
+    "figures/test_isolates.png": "e3763961d8424b2566dea5c9d9cefddf0eb081d6a18a22963c481cd980b8fb28",
+    "figures/test_map.pdf": "caaf77c75749f665e8839568f8a2063f4f8b43ee406a134e7acdf2ab299dd7a5",
+    "figures/test_map.png": "b4b31b0bc94d73d744fdb7ec45e4049fc049291c7af5e7688021a07e5e8075fb",
+    "figures/test_modularity.pdf": "1d808cc106dfff38583e581044280969276751bc1e4e648f6b0c21d76306c15d",
+    "figures/test_modularity.png": "5df82f1dd3f4fe3ea5e97b09ba5efd39d67eee0da6d7c40346a848a2df236bd2",
+    "figures/test_shortest_path.pdf": "209a3eb2b12661b7acb952d542f681bd5f289478d650a4dd0f454cfb723dcf94",
+    "figures/test_shortest_path.png": "abcbdf29466a669e0c2e8e9b6ade77a619631c052ddac3814bacd1584bbe5d6e",
+    "figures/test_top100k_categories.pdf": "589b97681c4097a729d2e2ef093c5070fbede3d0c352fc63eb108865cfb5ed79",
+    "figures/test_top100k_categories.png": "2494db1beafb349c87f034de42d4bd4ae43799c204d3a4150d50481e3779d9ce",
+    "figures/test_top100k_hits.pdf": "0da0617b248af5f964d25a2489b3e43bec650a3cadba11a76c45e2184d5a7804",
+    "figures/test_top100k_hits.png": "bcace4119b72fcfcf6b635248de35436081632286fb64cccc1f9aaa6a0ffd862",
+    "tables/sampled_binary.tex": "89593ba019c20706e22eb4d00321a8a507900dc3214f29308be1a4a3ddf8b193",
+    "tables/test_categories.tex": "a05ca161adb9046d842f15368a9bb82139b9d1e164768b56a736739f71bc2103",
+    "tables/test_ranking.tex": "5d5fb9a4d9e3bc5a71c2735686f709b25e238b0325cc498b7351f5722ade9df7",
+    "tables/test_topology.tex": "531a95f80bdaf1dcd4ce0bb547d26837fc1ff6020fd1fba21825a24abfdfb12d"
+  },
+  "report_source_sha256": {
+    "main.tex": "c7a32f607ca96fc457e69b200798b0f48a71e8b6250211284e837d8e149c10dc",
+    "README.md": "61929c2681c1838e023acbf9452b173e01b78d2bb68323ba2851f7f84099c85f",
+    "notes/SCIENTIFIC_INTERPRETATION.md": "8d235d01639d4865f7e99b81140be12b0c06f416d08e87a79305ba83c1b05ade",
+    "scripts/build_report_assets.py": "c9b383ccdcc0c38551497c40c457e4a4b2bf6cfa3cbbb94491e9f1be33410952",
+    "scripts/select_link_examples.py": "1dd65d09540b194a6073625bf44765f0c13ad22e6bf798750791944f8e8440bc"
+  },
+  "python": "3.13.5",
+  "matplotlib": "3.10.8",
+  "selected_budget": 100000,
+  "seed": 42
+}

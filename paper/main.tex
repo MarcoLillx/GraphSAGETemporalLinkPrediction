@@ -1,0 +1,690 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[english]{babel}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{geometry}
+\usepackage{float}
+\usepackage{placeins}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\geometry{margin=2.3cm}
+\hypersetup{colorlinks=true,linkcolor=blue!45!black,urlcolor=blue!45!black,citecolor=blue!45!black}
+\setlength{\emergencystretch}{3em}
+\setcounter{topnumber}{3}
+\setcounter{bottomnumber}{2}
+\setcounter{totalnumber}{5}
+\renewcommand{\topfraction}{.88}
+\renewcommand{\bottomfraction}{.75}
+\renewcommand{\textfraction}{.10}
+\renewcommand{\floatpagefraction}{.60}
+\raggedbottom
+\setlength{\textfloatsep}{13pt plus 3pt minus 3pt}
+\setlength{\floatsep}{10pt plus 2pt minus 2pt}
+\setlist{itemsep=2pt,topsep=4pt}
+\newcommand{\SAGE}{\textsc{GraphSAGE}}
+\newcommand{\SAGEP}{\textsc{GraphSAGE+Popularity}}
+\newcommand{\ap}{\operatorname{AP}}
+\newcommand{\mapmetric}{\operatorname{MAP}}
+\title{Inductive Temporal Directed Link Prediction with GraphSAGE\\
+\large A Reproducible Study of Historical Destination Popularity}
+\author{\textit{Author and affiliation to be completed}}
+\date{Experimental results consolidated: 9 December 2026}
+\input{tables/random_reference.tex}
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We investigate inductive, directed link prediction in a social network represented by cumulative temporal snapshots. A two-layer, direction-aware GraphSAGE mean encoder and an ordered-pair multilayer perceptron (MLP) decoder are compared with a variant that adds the historical in-degree of the candidate destination as a decoder feature. Hyperparameters and the model-selection decision were fixed using a development period; both selected configurations were subsequently retrained from scratch on four historical transitions and evaluated on a held-out final transition. The final test comprises 27,002 users, 176,290,370 eligible ordered pairs, and 116,627 newly observed directed links. GraphSAGE with destination popularity achieves a source-macro mean average precision (MAP) of 0.010388, compared with 0.006695 for the directed GraphSAGE reference model, and identifies 1,671 versus 714 observed links among the globally highest-scoring 100,000 candidates. Gains are strongly concentrated in links from newly observed users to historical users; structural fidelity, especially modularity and clustering, does not uniformly improve. We report the exact evaluation definitions, leakage controls, reproducibility artifacts, and limitations of snapshot-based temporal reconstruction.
+\end{abstract}
+\clearpage
+\setcounter{tocdepth}{1}
+\tableofcontents
+\clearpage
+
+\section{Introduction and research objectives}
+\label{sec:task}
+Social-network analysis increasingly involves changing populations as well as changing relationships. A link-prediction system must therefore not only identify plausible relationships among known users, but also represent users for whom no historical graph neighborhood is available. The problem becomes particularly challenging when relationships are directed: an account following another account does not imply the reverse relationship. A feature-based inductive encoder such as GraphSAGE \cite{hamilton2017inductive} provides a useful starting point, because it learns a shared representation function rather than a fixed embedding for each user. Nevertheless, in a cold-start setting its structural messages are absent for newly observed users, and the usefulness of historical destination popularity must be established empirically.
+
+This study addresses three research questions:
+\begin{enumerate}[label=\textbf{RQ\arabic*.},leftmargin=*]
+\item Does adding historical destination in-degree improve the exhaustive ranking of newly observed directed links relative to a direction-aware GraphSAGE reference model?
+\item Are the resulting gains shared across old-to-new, new-to-old and new-to-new links, or concentrated in a particular category?
+\item Does improved individual-link retrieval yield a predicted graph whose aggregate structural properties more closely match the observed graph?
+\end{enumerate}
+
+The contribution is a documented adaptation of GraphSAGE to directed, snapshot-conditional link prediction; a comparison of text-only, structural and popularity-augmented approaches during development; and a held-out evaluation of the two frozen GraphSAGE configurations using complete eligible-destination rankings and a common global prediction budget. These objectives connect the quality of individual edge retrieval with the properties of the reconstructed network. They do not imply that the proposed adaptation constitutes a new general graph-learning algorithm.
+
+This study predicts the \emph{first observed appearance} of directed links between successive cumulative snapshots, not the exact time at which a follow action occurred. A directed edge $(u,v)$ represents a source user $u$ linking to a destination user $v$. An unobserved link at the test snapshot is a negative \emph{for that observation window}, not necessarily a permanently nonexistent relationship.
+
+\subsection{Formal task definition}
+Let $G_t=(V_t,E_t)$ denote the cumulative directed graph available at snapshot $t$, and let $V_{t+1}$ denote the user population in the arrival snapshot. Define the newly observed users and positive link labels as
+\begin{align}
+N_{t+1} &= V_{t+1}\setminus V_t, \\
+Y_{t+1} &= E_{t+1}\setminus E_t.
+\end{align}
+The set of eligible directed candidates, excluding self-loops, is
+\begin{equation}
+\mathcal C_{t+1}=\bigl\{(u,v)\in V_{t+1}\times V_{t+1}:
+ u\ne v,\ \bigl(u\in N_{t+1}\ \lor\ v\in N_{t+1}\bigr)\bigr\}.
+\label{eq:candidates}
+\end{equation}
+This candidate restriction is specific to the reconstructed dataset: every newly observed link involves at least one newly observed user, and the historical-to-historical positive category is empty. The eligible categories are \emph{old$\to$new}, \emph{new$\to$old}, and \emph{new$\to$new}. The inference graph uses $E_t$, never $Y_{t+1}$; user text-derived features from the arrival snapshot are available before candidate edges are scored. This is therefore \emph{snapshot-conditional inductive inference}, rather than a forecast made before observing any arrival-period content.
+
+\section{Theoretical background and related work}
+\label{sec:background}
+\subsection{Directed graphs and link prediction}
+A simple directed graph $G=(V,E)$ consists of a vertex set $V$ and ordered edges $E\subseteq V\times V$, with no self-loops in this study. Its adjacency matrix $A$ has entries $A_{uv}=\mathbf{1}[(u,v)\in E]$. Unlike an undirected adjacency matrix, $A$ need not be symmetric. The degree of a vertex has two components:
+\begin{equation}
+ d_{\mathrm{in}}(v)=\sum_{u\in V} A_{uv},\qquad
+ d_{\mathrm{out}}(v)=\sum_{u\in V} A_{vu}.
+\end{equation}
+For a follower-to-followed network, these count followers and followed accounts, respectively. A reciprocal relationship corresponds to two distinct arcs. Classical social-network link prediction uses the observed topology to rank plausible missing or later-observed connections, as formalized by Liben-Nowell and Kleinberg \cite{liben2007link}. Here the prediction target is a restricted set of ordered pairs involving newly observed users, as defined in Section~\ref{sec:task}.
+
+\subsection{Graph neural networks and inductive learning}
+A graph neural network (GNN) updates each node representation by combining its current features with messages from its neighbors \cite{gilmer2017message}. A mean or sum is independent of neighbor ordering; repeating this operation allows information to travel across multiple hops. In a transductive setting, the target vertices are available during representation learning. In contrast, an inductive encoder learns shared parameters, so embeddings can be computed for previously unseen vertices with compatible features. In this study, newly observed users have no historical neighbors but do have text features. They are represented by the encoder's self-feature transformations.
+
+\subsection{The original GraphSAGE framework}
+Hamilton, Ying and Leskovec \cite{hamilton2017inductive} introduced GraphSAGE (Graph Sample and Aggregate) to learn embedding-generation functions rather than a fixed embedding for each training node. In its general forward algorithm, a layer aggregates representations from a neighborhood and combines them with the current representation of the center node. With a mean aggregator, a formulation of the general concatenation-based update is
+\begin{align}
+ a_v^{(k)} &= \frac{1}{|\mathcal S_k(v)|}\sum_{u\in\mathcal S_k(v)} h_u^{(k-1)},\\
+ q_v^{(k)} &= \rho\bigl(W_k[h_v^{(k-1)}\|a_v^{(k)}]\bigr),\qquad
+ h_v^{(k)}=\frac{q_v^{(k)}}{\|q_v^{(k)}\|_2},
+\end{align}
+shown for nonempty sampled neighborhoods and nonzero $q_v^{(k)}$. Here $\mathcal S_k(v)$ denotes the neighbors selected at layer $k$, $\rho$ is a nonlinearity, and $\|$ denotes concatenation. The original framework considers mean, LSTM and pooling aggregators and a convolutional variant; its fixed-size neighborhood sampling limits computation in minibatch training. It is not intrinsically a temporal model. The present study uses all available historical neighbors, separate incoming and outgoing means, zero messages for empty neighborhoods and a numerically safe $L_2$ normalization. These are explicit implementation choices, not claims about the original algorithm. The exact implemented update is given in Section~\ref{sec:directed-encoder}.
+
+\subsection{Directed and temporal link prediction}
+A dot-product decoder $z_u^\top z_v$ is symmetric and cannot distinguish the two directions of a pair. Directed embeddings such as HOPE \cite{ou2016hope} motivate asymmetric scoring; here an MLP uses the ordered source and destination embeddings. Event-based methods such as JODIE \cite{kumar2019jodie} and Temporal Graph Networks \cite{rossi2020tgn} exploit timestamped interactions. Since follow-creation times are unavailable, our study instead uses discrete snapshots, with no recurrent memory or continuous-time modeling. Negative-sampling choices also affect dynamic link-prediction evaluation \cite{poursafaei2022evaluation}; we separate balanced sample diagnostics from exhaustive candidate ranking.
+
+\subsection{Historical popularity}
+Preferential attachment relates network growth to existing degree \cite{barabasi1999scaling}; classical link-prediction heuristics also use endpoint degree products \cite{liben2007link}. Our model instead adds the scalar $\log(1+d_{\mathrm{in},t}(v))$ to the decoder. The logarithm compresses large degree values, and the model learns how to use this feature. A new destination has zero historical in-degree, so popularity alone cannot distinguish new destinations. This adaptation is evaluated as an empirical comparison, not as a new general graph-learning algorithm.
+
+\section{Data representation and temporal protocol}
+\label{sec:temporal}
+The analysis uses six cumulative snapshots, labeled by the newly added post observation periods: 2016--2021, 2022,
+2023, 2024, January--June 2025, and July 1--August 2, 2025. The final two labels are based on the observed UTC post timestamp ranges, rather than on the original collection names. Across these observations,
+182,545 posts were represented using DistilBERT-based text embeddings
+\cite{sanh2019distilbert}. Per-user aggregation yields 768-dimensional
+node features. These representations describe the content available at each
+snapshot, rather than a directly observed future graph structure.
+Feature normalization is fitted on training snapshots alone, then applied
+to the arrival snapshot. Newly observed users can thus have text-derived
+features while remaining isolated in the historical adjacency until links
+are inferred.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Audited cumulative snapshots used in the chronological reconstruction. Link counts exclude duplicate arcs and self-loops. The first period provides the initial historical graph, not a supervised transition. Period labels describe post batches, not dated follow events.}
+\label{tab:snapshot-audit}
+\begin{tabular}{lrrrr}
+\toprule
+Observation period & Users & Directed links & New links & New posts \\
+\midrule
+2016--2021 & 9,929 & 44,918 & --- & 18,926 \\
+2022 & 14,548 & 116,023 & 71,105 & 13,108 \\
+2023 & 17,834 & 221,273 & 105,250 & 13,376 \\
+2024 & 20,198 & 342,751 & 121,478 & 13,400 \\
+Jan--Jun 2025 & 23,512 & 704,282 & 361,531 & 44,878 \\
+Jul--Aug 2, 2025 & 27,002 & 820,909 & 116,627 & 78,857 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+For each transition, the historical inference graph is kept separate
+from the newly observed directed links used as supervision or ground truth.
+Only historical edges contribute to neighbor aggregation or to the
+historical destination in-degree. Consequently, newly arriving users have
+no observed historical neighbors, making the setting a form of inductive
+cold start conditioned on their available text features.
+
+The timestamp audit establishes the observed endpoints of the two final incremental post batches (Table~\ref{tab:post-dates}). The corresponding cumulative collections contain 103,688 and 182,545 posts, respectively, both beginning on 22 August 2016 at 06:51:47 UTC. The latest post in the former batch precedes the earliest post in the latter; thus their observed post timestamp ranges are disjoint. These are sample extrema, not documented acquisition cutoffs for the social graph.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Observed UTC timestamp extrema for the last two incremental post batches (displayed to millisecond precision).}
+\label{tab:post-dates}
+\begin{tabular}{lrr}
+\toprule
+ & Penultimate batch & Final batch \\
+\midrule
+Earliest post & 2025-01-01 00:09:43.968 & 2025-07-01 00:09:21.548 \\
+Latest post & 2025-06-30 23:54:17.414 & 2025-08-02 18:36:23.458 \\
+New posts & 44,878 & 78,857 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Exploratory analysis of the reconstructed network}
+\label{sec:eda}
+The cumulative population grows from 9,929 to 27,002 users, while the number of unique directed arcs rises from 44,918 to 820,909 (Figure~\ref{fig:evolution}). For a directed simple graph with $n_t=|V_t|$ vertices and $m_t=|E_t|$ arcs, the mean total degree and directed density are
+\begin{equation}
+ \overline d_t=\frac{2m_t}{n_t},\qquad
+ \delta_t=\frac{m_t}{n_t(n_t-1)}.
+ \label{eq:density}
+\end{equation}
+The mean total degree increases from 9.05 in the initial snapshot to 60.80 in the final snapshot. Density rises from 0.0456\% to a maximum of 0.1274\% in January--June 2025, then decreases to 0.1126\% in the final snapshot. Thus the absolute number of edges can continue to grow while the fraction of possible directed edges decreases. All quantities describe the supplied cumulative reconstructions, not rates of link creation in equal-length time intervals.
+
+\begin{figure}[!htbp]
+\centering\includegraphics[width=.86\linewidth]{figures/snapshot_evolution.pdf}
+\caption{Growth of the reconstructed network: (a) users, (b) directed edges, (c) mean total degree and (d) directed density. The horizontal axis is the ordered snapshot index, not an equally spaced time axis. Each panel uses all users in its own snapshot.}
+\label{fig:evolution}
+\end{figure}
+
+The observed additions also have a non-uniform category distribution (Figure~\ref{fig:observed-categories}). The development arrival batch (January--June 2025) contributes 361,531 newly observed arcs, of which 53,116 are new-to-new. The final arrival batch contributes 116,627 arcs, of which only 3,483 (2.99\%) are new-to-new. The latter batch contains 78,857 new posts despite its much shorter observed post timestamp range. Consequently, post volume, newly observed edge counts and cohort sizes do not change proportionally. No inference about platform-wide activity rates follows from these sample counts.
+\begin{figure}[!htbp]
+\centering\includegraphics[width=.86\linewidth]{figures/snapshot_link_categories.pdf}
+\caption{Observed additions to the directed edge sets by category. No old-to-old additions are present in the supplied transitions. The totals above the bars count newly observed arcs, not time-normalized rates.}
+\label{fig:observed-categories}
+\end{figure}
+The absence of old-to-old additions is a material property of the reconstruction: it supports the restricted candidate task, but cannot establish that historical users never form new relationships in the real network. The observed patterns may reflect how edge lists were assembled as the observed user population expanded.
+
+\FloatBarrier
+\subsection{Text encoding and user-level feature construction}
+\label{sec:feature-engineering}
+The preprocessing implementation specifies the pretrained cased DistilBERT
+encoder (\texttt{distilbert-base-cased}) \cite{sanh2019distilbert}, with a maximum
+sequence length of 512 tokens, truncation and batch-dependent padding. Post content is passed
+to the tokenizer without an additional explicit text-cleaning stage in
+this implementation. The language model is frozen and run in evaluation
+mode; no link labels are used to fine-tune its weights. Let
+$H_{p,i}\in\mathbb R^{768}$ denote the final-layer contextual representation
+of token $i$ in post $p$, and $m_{p,i}\in\{0,1\}$ its attention-mask value.
+The post embedding is the masked token mean
+\begin{equation}
+ e_p=\frac{\sum_{i=1}^{L_p} m_{p,i}H_{p,i}}
+ {\max\{1,\sum_{i=1}^{L_p}m_{p,i}\}}\in\mathbb R^{768}.
+ \label{eq:post-pooling}
+\end{equation}
+Padding is excluded; special tokens with a nonzero mask are retained.
+The construction encodes each distinct post once. For the set
+$\mathcal P_v^{\leq t}$ of posts assigned to user $v$ through cumulative
+snapshot $t$, the node feature is
+\begin{equation}
+ x_v^{(t)}=\frac{1}{|\mathcal P_v^{\leq t}|}
+ \sum_{p\in\mathcal P_v^{\leq t}} e_p.
+ \label{eq:user-pooling}
+\end{equation}
+Accumulation uses double precision before the user mean is stored in
+single precision. This is an equally weighted mean over posts, not an
+average of snapshot means or an attention-weighted user representation.
+It preserves a fixed-dimensional input while discarding post ordering
+and potentially some information about changes in interests over time.
+Each represented user has at least one post in the cumulative collection.
+The validation procedure checks unique post identifiers, valid timestamps,
+consistent author and text fields across cumulative collections, finite
+768-dimensional embeddings, and equality of the recomputed cumulative
+user means within numerical tolerances. The saved embedding provenance record confirms the model identifier, maximum sequence length, pooling strategy and 182,545 encoded posts. The exact pretrained-weight revision is not recorded.
+
+\subsection{Graph reconstruction and feature standardization}
+Let the inference context for transition $t\to t+1$ be
+\begin{equation}
+ \widetilde G_{t+1}=(V_{t+1},E_t),\qquad
+ X_{t+1}=(x_v^{(t+1)})_{v\in V_{t+1}}.
+ \label{eq:inference-context}
+\end{equation}
+Users are introduced according to their first appearance in the supplied
+post snapshots, not their account-creation time. The directed edge lists
+represent follower-to-followed relationships. Duplicate arcs and
+self-loops are removed from the derived graph; unknown endpoints and
+non-cumulative edge sets are rejected. Stable, append-only row indices
+align user features with graph nodes. The conversion verifier checks
+that the inference adjacency equals the historical edge set, that the
+positive labels equal the observed edge-set difference, and that the
+feature rows equal those of the arrival snapshot. These checks protect
+against structural leakage, not against every possible source of temporal
+bias in the original data collection.
+
+With $a=|V_t|$ historical and $b=|N_{t+1}|$ newly observed users, the
+eligible ordered-pair count is
+\begin{equation}
+ |\mathcal C_{t+1}|=2ab+b(b-1).
+ \label{eq:candidate-count}
+\end{equation}
+The two cross-cohort categories each contain $ab$ possible pairs, and
+new-to-new contains $b(b-1)$. Table~\ref{tab:transitions-audit} records
+the transition-level counts; no newly observed old-to-old links were
+reported in any of the five transitions.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Transition-level candidate space and observed positive-link prevalence. New users are defined by first appearance in the supplied observation sequence.}
+\label{tab:transitions-audit}
+\begin{tabular}{lrrrr}
+\toprule
+Arrival snapshot & New users & Eligible pairs & New links & Prevalence \\
+\midrule
+2022 & 4,619 & 113,054,644 & 71,105 & 0.0629\% \\
+2023 & 3,286 & 106,403,966 & 105,250 & 0.0989\% \\
+2024 & 2,364 & 89,905,284 & 121,478 & 0.1351\% \\
+Jan--Jun 2025 & 3,314 & 144,851,626 & 361,531 & 0.2496\% \\
+Jul--Aug 2, 2025 & 3,490 & 176,290,370 & 116,627 & 0.0662\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Feature standardization is fitted independently in each training stage.
+For the multiset $\mathcal R$ of user-feature rows from the arrival
+snapshots of its training transitions, let $M=|\mathcal R|$. For each
+feature coordinate $j$, the implementation computes
+\begin{align}
+ \mu_j &= M^{-1}\sum_{x\in\mathcal R}x_j,\\
+ \sigma_j &= \max\left(10^{-4},
+ \sqrt{\max\left(0,M^{-1}\sum_{x\in\mathcal R}x_j^2-\mu_j^2\right)}\right),\\
+ \widehat x_{v,j}^{(t+1)} &= (x_{v,j}^{(t+1)}-\mu_j)/\sigma_j.
+ \label{eq:standardization}
+\end{align}
+This uses population variance, not sample variance. A user appearing
+in multiple training transitions contributes one row per appearance;
+$M$ counts user-snapshot rows, not distinct people. The final refits each
+use 76,092 such rows. The fitted mean and scale are then held fixed for
+inference, including newly observed users in the held-out snapshot.
+
+\subsection{Expanding-window development and final refit}
+The experiment follows a chronological expanding-window protocol. At each executed development stage a model and optimizer are initialized from scratch; no learned weights are carried forward. The directed reference model was evaluated across the first three expanding-window stages. The popularity-augmented variant was evaluated at the third development stage before its final refit; the protocol diagram represents the available schedule, not a claim that every variant was trained at every stage. The final model-selection stage trains on the first three transitions and validates on 2024 $\to$ January--June 2025. Epoch selection at the third stage maximizes sampled validation ROC-AUC on a fixed balanced sample of 10,000 positives and 10,000 negatives, with a maximum of 20 epochs and patience of five epochs. The selected number of epochs is 12 for GraphSAGE and 13 for GraphSAGE with historical destination popularity. Both models are then \emph{retrained from scratch} on four training transitions, totaling 659,364 observed positive links. Their final checkpoints do not undergo additional validation-based early stopping.
+
+The held-out final test is the transition January--June 2025 $\to$ July 1--August 2, 2025. Its labels are used only for evaluation, after models, ranking policy, and global selection budget have been fixed. Figure~\ref{fig:temporal-split} depicts the separation.
+\begin{figure}[!htbp]
+\centering\includegraphics[width=\linewidth]{figures/temporal_protocol_expanding_window.pdf}
+\caption{Chronological expanding-window development, final refit, and reserved held-out test. Each training stage starts from newly initialized weights.}
+\label{fig:temporal-split}
+\end{figure}
+
+\subsection{Development-stage learning results}
+\label{sec:rolling-results}
+Table~\ref{tab:rolling-results} reports the actual expanding-window development runs. The first three rows concern the directed reference model; the final row is the popularity variant evaluated on the same third-stage split. ROC-AUC and average precision (AP) are calculated on the balanced diagnostic pairs; the development F1 threshold is selected on the validation sample. These values therefore describe development performance, not final test performance or population-level precision.
+
+\begin{table}[htbp]
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\caption{Development runs on increasing training histories. Best epochs are selected by sampled validation ROC-AUC. The Stage 1 optimum occurs at the epoch cap. The popularity variant was not evaluated at Stages 1 and 2.}
+\label{tab:rolling-results}
+\begin{tabular}{llrrrrr}
+\toprule
+Model & Arrival period & Train trans. & Epoch & ROC-AUC & AP & F1 \\
+\midrule
+GraphSAGE & 2023 & 1 & 20 & 0.8278 & 0.8307 & 0.7712 \\
+GraphSAGE & 2024 & 2 & 15 & 0.8541 & 0.8459 & 0.7900 \\
+GraphSAGE & Jan--Jun 2025 & 3 & 12 & 0.8256 & 0.8113 & 0.7659 \\
+G. + popularity & Jan--Jun 2025 & 3 & 13 & 0.8343 & 0.8236 & 0.7712 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The reference model's validation ROC-AUC does not increase monotonically as the training history expands, since each stage evaluates a different arrival cohort and edge distribution. Stage 1 reaches its best recorded score at the maximum of 20 epochs; convergence beyond that cap was not assessed. On the common Stage 3 validation split, adding destination popularity raises ROC-AUC from 0.8256 to 0.8343 and AP from 0.8113 to 0.8236. The exhaustive retrieval experiment below is more directly relevant to the research objective.
+
+\subsection{Validation-only comparisons and frozen selection}
+\label{sec:validation-selection}
+The decision to use historical destination in-degree was based exclusively on the
+2024 $\to$ January--June 2025 development transition. This validation snapshot
+has 23,512 users, 144,851,626 eligible directed pairs, and 361,531 positive
+links. Ranking evaluation exhaustively scored all eligible pairs for each listed
+model; Table~\ref{tab:validation-selection} summarizes its principal measurements.
+This table is a \emph{development record}, not an independent test result. Relative to the reference GraphSAGE, the popularity variant improves full MAP by approximately 12.7\% and retrieves 1,322 more observed links at the fixed global budget (a 61.5\% relative gain). The text-only comparator is slightly weaker in full MAP than the directed reference model; this comparison is informative but cannot isolate the effect of graph messages independently of differences in model capacity and training schedule.
+
+\input{tables/validation_selection.tex}
+
+A further validation-only policy ablation imposed category quotas proportional
+to the number of eligible pairs, with a fixed global budget of 100,000:
+46,210 old$\to$new, 46,210 new$\to$old, and 7,580 new$\to$new.
+It selected 2,599 observed links, compared with 3,470 using the unmodified global popularity ranking: a loss of 871 hits (25.1\%). Although quotas provided category coverage, they did
+not improve the measured topology consistently. We therefore \emph{froze the
+global ranking without quotas} for the final test. Quotas do not change the
+underlying logits or source-wise MAP. The text-only comparator had a different
+parameter count and training schedule, and was used as a development ablation,
+not as a Stage-4 test model. In category-restricted validation, the historical
+in-degree heuristic alone achieved a new$\to$old MAP of 0.044873, compared
+with 0.036532 for GraphSAGE with popularity; the neural variant therefore did
+not outperform this heuristic on every subtask. Repeated analysis of a single
+validation period may favor development-period characteristics; held-out results
+are presented separately in Section~\ref{sec:test-results}.
+
+\section{Model architecture}
+\label{sec:architecture}
+Both tested models use the same directed GraphSAGE encoder and ordered-pair MLP decoder. The sole architectural difference is a scalar destination-popularity feature appended to the decoder input in the variant. Figure~\ref{fig:architecture} summarizes the computational path.
+\begin{figure}[!htbp]
+\centering\includegraphics[width=\linewidth]{figures/architecture_graphsage_directed.pdf}
+\caption{Implemented direction-aware two-layer mean GraphSAGE and ordered-pair MLP decoder. The historical destination in-degree feature is used only by the popularity variant.}
+\label{fig:architecture}
+\end{figure}
+
+\subsection{Direction-aware GraphSAGE mean aggregation}
+\label{sec:directed-encoder}
+For each layer $k\in\{1,2\}$, let $h_v^{(k-1)}$ be the representation of vertex $v$. The historical incoming and outgoing neighbor sets are respectively
+\begin{equation}
+\mathcal N_{\mathrm{in},t}(v)=\{u:(u,v)\in E_t\},\qquad
+\mathcal N_{\mathrm{out},t}(v)=\{u:(v,u)\in E_t\}.
+\end{equation}
+After dropout is applied to layer inputs, the two distinct mean messages are
+\begin{equation}
+\mu_{\mathrm{in},t}^{(k)}(v)=\frac{\sum_{u\in\mathcal N_{\mathrm{in},t}(v)}\widetilde h_u^{(k-1)}}{\max\{1,|\mathcal N_{\mathrm{in},t}(v)|\}},\qquad
+\mu_{\mathrm{out},t}^{(k)}(v)=\frac{\sum_{u\in\mathcal N_{\mathrm{out},t}(v)}\widetilde h_u^{(k-1)}}{\max\{1,|\mathcal N_{\mathrm{out},t}(v)|\}}.
+\label{eq:aggregation}
+\end{equation}
+An empty neighborhood yields the zero vector. Concatenating the self representation and both directed messages gives
+\begin{equation}
+ h_v^{(k)}=\operatorname{L2Norm}\!\left(\operatorname{ReLU}\!\left(
+ W_k\bigl[\widetilde h_v^{(k-1)}\Vert \mu_{\mathrm{in},t}^{(k)}(v)
+ \Vert \mu_{\mathrm{out},t}^{(k)}(v)\bigr]+b_k\right)\right).
+ \label{eq:graphsage}
+\end{equation}
+Here $\Vert$ denotes vector concatenation. The initial representation $h_v^{(0)}$ is the standardized 768-dimensional user feature; both hidden and final representation dimensions are 128. Dropout is 0.1. The aggregation uses \emph{all} historical neighbors through row-normalized sparse matrices, rather than the stochastic neighbor sampling of the original GraphSAGE algorithm \cite{hamilton2017inductive}. Separating incoming and outgoing means is an explicit directed adaptation.
+There are no trainable node-identity embeddings; the same learned
+transformations apply to historical and newly observed users. At inference,
+for a newly observed node both historical neighbor means are zero in both
+layers. Its representation therefore reduces to two learned self-feature
+transformations (with dropout disabled):
+\begin{equation}
+ h_v^{(k)}=\operatorname{L2Norm}\bigl(\operatorname{ReLU}
+ (W_{k,\mathrm{self}}h_v^{(k-1)}+b_k)\bigr),\quad v\in N_{t+1}.
+ \label{eq:coldstart}
+\end{equation}
+Here $W_{k,\mathrm{self}}$ denotes the block of $W_k$ acting on self
+features. Thus inductive capability does not mean that new nodes already
+receive historical graph messages; it means their embeddings can be
+computed from available features without learning new node-specific parameters.
+
+\subsection{Ordered-pair decoder and historical popularity prior}
+\label{sec:decoder}
+Let $z_u=h_u^{(2)}\in\mathbb R^{128}$. For a candidate directed pair $(u,v)$, define
+\begin{equation}
+ r_{uv}=\bigl[z_u\Vert z_v\Vert |z_u-z_v|\Vert(z_u\odot z_v)\bigr]\in\mathbb R^{512},
+ \label{eq:ordered}
+\end{equation}
+where $\odot$ is elementwise multiplication. The ordered slots $z_u$ and $z_v$ allow $s(u,v)\ne s(v,u)$.
+
+The baseline decoder takes $d_{uv}=r_{uv}$. The popularity variant uses
+\begin{equation}
+ p_t(v)=\log\bigl(1+\deg_{\mathrm{in},E_t}(v)\bigr),\qquad
+ d_{uv}=\bigl[r_{uv}\Vert p_t(v)\bigr]\in\mathbb R^{513}.
+ \label{eq:popularity}
+\end{equation}
+The prior is computed \emph{only} from historical adjacency $E_t$; newly arrived destinations have zero historical in-degree. Both variants use the ordered MLP logit
+\begin{equation}
+ s_\theta(u,v)=w_2^\top\operatorname{Dropout}\bigl(\operatorname{ReLU}(W_1d_{uv}+b_1)\bigr)+b_2,
+ \label{eq:decoder}
+\end{equation}
+with a 128-unit hidden layer and scalar output. The directed reference model has 410,113 trainable parameters; the variant has 410,241. The decoder output is a raw logit, and $\sigma(s_\theta)$ is an uncalibrated sigmoid score rather than a calibrated link probability. Ranking uses raw logits; the illustrative prediction table displays sigmoid scores.
+
+\subsection{Optimization}
+For each training transition, define $\mathcal B$ as the full set of
+selected positive and sampled negative ordered pairs for that transition.
+The training objective is binary cross entropy with logits:
+\begin{equation}
+\mathcal L(\theta)=-\frac{1}{|\mathcal B|}\sum_{(u,v,y)\in\mathcal B}
+\left[y\log\sigma(s_\theta(u,v))+(1-y)\log\bigl(1-\sigma(s_\theta(u,v))\bigr)\right].
+\label{eq:loss}
+\end{equation}
+Training uses all positive edges of each training transition and one
+unique directed negative per positive, stratified by edge category.
+Negatives are drawn by uniform endpoint sampling within each category,
+with rejection of self-loops, duplicates, historical edges and all
+positives in that arrival snapshot (including positives outside any
+sampled positive subset). New negative samples are generated at each
+epoch. This is label-aware sampling for supervision, not a deployment
+procedure; an unobserved pair may become positive in a later snapshot.
+The balanced 1:1 class ratio is not the population prevalence.
+
+Optimization uses AdamW with learning rate $10^{-3}$, weight decay
+$10^{-4}$, gradient norm clipping at 1.0 and seed 42. In each epoch the
+training transitions are processed in chronological order. Within a
+transition, the full-graph encoder is evaluated once; its embeddings
+are reused to score shuffled pairs in chunks of 4,096. Chunk losses
+are normalized by the total number of pairs in the transition, and
+the gradients are accumulated before one backward pass through the
+encoder and one optimizer update. Consequently, 4,096 is a decoder
+chunk size, not the size of an independent optimizer update. Each epoch
+of the final refit comprises four optimizer updates. The reported
+training loss is the arithmetic mean of the per-transition losses,
+not a global edge-weighted loss over all training transitions.
+
+\section{Ranking protocol and mathematical metrics}
+\label{sec:metrics}
+For each source $u$, the decoder scores every destination $v$ for which $(u,v)\in\mathcal C_{t+1}$. Candidates are sorted by descending raw logit, with deterministic tie breaking by ascending target index. Let $n_u^+$ be the number of positive links for source $u$, and let $\operatorname{rel}_u(j)\in\{0,1\}$ indicate whether the target at rank $j$ is observed as positive.
+
+\subsection{Per-source average precision and MAP}
+For a source with $n_u^+>0$, the full average precision is
+\begin{equation}
+ \ap(u)=\frac{1}{n_u^+}\sum_{j=1}^{|\mathcal C(u)|}
+ \operatorname{rel}_u(j)\frac{\sum_{i=1}^{j}\operatorname{rel}_u(i)}{j},
+\end{equation}
+where $\mathcal C(u)$ denotes eligible targets for source $u$. Let $\mathcal U^+=\{u:n_u^+>0\}$; then
+\begin{equation}
+ \mapmetric=\frac{1}{|\mathcal U^+|}\sum_{u\in\mathcal U^+}\ap(u).
+ \label{eq:map}
+\end{equation}
+Average precision rewards relevant destinations appearing early in each source ranking; MAP gives each positive source equal weight. Only sources with at least one observed positive are included in this macro-average: 9,307 of 27,002 sources in the final test. The main result is full MAP. Truncated MAP@K and category-specific definitions are given in Appendix~\ref{app:metrics}.
+
+\subsection{Global fixed-budget evaluation}
+Separately, let $S_L$ contain the $L=100{,}000$ highest-scoring eligible pairs \emph{across all sources}, and let $H_L=|S_L\cap Y_{t+1}|$. We report
+\begin{equation}
+ P@L=\frac{H_L}{L},\qquad R@L=\frac{H_L}{|Y_{t+1}|},\qquad
+ F_1@L=\frac{2H_L}{L+|Y_{t+1}|}.
+ \label{eq:globalpr}
+\end{equation}
+These global values must not be confused with macro per-source Precision@100 or with binary classification metrics obtained using an artificial negative sample. The expected precision of uniform candidate selection is $|Y_{t+1}|/|\mathcal C_{t+1}|\approx0.0662\%$ on the final test; this is a descriptive chance reference, not a trained baseline experiment.
+
+\subsection{Balanced binary diagnostics}
+ROC-AUC measures how often a positive pair receives a higher score than a negative pair (ties receive half credit). Average precision (AP) summarizes the precision--recall curve; F1 combines precision and recall. These diagnostics use a balanced sample rather than all candidates. Appendix~\ref{app:metrics} records their exact definitions.
+
+\section{Held-out test results}
+\label{sec:test-results}
+\label{sec:results}
+The final test comprises 27,002 sources, 176,290,370 eligible ordered pairs per model, and 116,627 observed positive links. Both predictors are the independent Stage-4 refits trained without test labels. The positive-pair prevalence differs substantially from the validation transition (approximately 0.0662\% versus 0.2496\%). Consequently, lower absolute MAP values on the test do not, on their own, establish poorer temporal generalization: the candidate distribution and source cohorts differ.
+\SAGEP{} increases full MAP from 0.006695 to 0.010388 (\textbf{+55.2\% relative}) and global Top-100,000 observed hits from 714 to 1,671 (\textbf{+957, or +134.0\% relative}). Its global Top-100,000 precision is 1.671\% and recall is 1.433\%. Relative to uniform selection over all eligible pairs, its precision is approximately 25.3 times the candidate prevalence; nevertheless, absolute precision and recall remain low.
+
+\begin{table}[!htbp]
+\centering\small
+\caption{Main performance results on the held-out temporal test. The complete ranking uses all 176,290,370 eligible ordered pairs per model; sampled diagnostics use 10,000 positives and 10,000 negatives. The two evaluation settings must not be interpreted interchangeably. Higher values are better.}
+\label{tab:main-summary}
+\input{tables/main_performance_summary.tex}
+\end{table}
+Table~\ref{tab:main-summary} is the compact comparison; detailed metrics are reported in Appendix~\ref{app:metrics}. For context, a uniform random ordering of each source's eligible destinations has an exact expected full MAP of \RandomFullMAP{}. The two neural models reach \ReferenceMAPLift{} and \PopularityMAPLift{} times this reference, respectively. Uniform global selection would recover about 66 observed links on average, compared with 714 and 1,671. Figure~\ref{fig:ranking-overview} shows both comparisons. These are analytical chance references, not additional trained models or significance tests. Absolute retrieval performance remains limited.
+\begin{figure}[!htbp]
+\centering\includegraphics[width=.95\linewidth]{figures/heldout_ranking_overview.pdf}
+\caption{Held-out retrieval comparison: (a) full source-macro MAP and (b) observed positive links among the globally highest-scoring 100,000 candidates. Both models score the same eligible pairs. Gray bars are analytical expectations under uniform random ordering (a) and uniform global selection (b).}
+\label{fig:ranking-overview}
+\end{figure}
+
+\FloatBarrier
+\subsection{Edge-category analysis}
+The popularity variant yields a category MAP of 0.029452 for new$\to$old links versus 0.015113 for the directed GraphSAGE reference model, but decreases MAP for old$\to$new (0.003569 versus 0.003676) and new$\to$new (0.002133 versus 0.002569). Of the variant's global Top-100,000 pairs, 95,696 are new$\to$old, 4,304 are old$\to$new, and none are new$\to$new. Its 1,671 observed global hits comprise 1,660 new$\to$old and 11 old$\to$new links. This is a material source of category bias, not evidence of uniform improvement.
+
+\input{tables/test_categories.tex}
+
+
+
+The observed new-to-old category constitutes 53.43\% of positive additions, but 95.7\% of the popularity variant's global selections (Appendix~\ref{app:metrics}). Neither model selects a new-to-new pair within the global budget, although both have nonzero category-restricted MAP. This distinction illustrates how a fixed global ranking can exclude a category even when its within-category ranking has some predictive signal.
+
+\begin{figure}[!htbp]
+\centering\includegraphics[width=.76\linewidth]{figures/test_category_map.pdf}
+\caption{Category-restricted MAP, calculated over the positive sources and eligible targets of each individual category.}
+\label{fig:category-map}
+\end{figure}
+
+
+
+
+\FloatBarrier
+\subsection{Balanced binary-sample diagnostics}
+The diagnostic set contains 10,000 positive and 10,000 sampled negative directed pairs. A \emph{pre-fixed} threshold of logit $\ge0$ (sigmoid $\ge0.5$) is used; no threshold is learned from held-out labels. Because the class prevalence is artificially 50\%, sampled precision, AP, and F1 cannot be interpreted as population metrics. The ranking measurements above are the primary evaluation.
+
+\FloatBarrier
+\section{Graph topology and structural fidelity}
+\label{sec:topology}
+The predicted graphs add the global Top-100,000 directed links to the historically known 704,282 edges. Both predicted graphs therefore contain 804,282 directed edges, whereas the observed final graph contains 820,909. A fixed prediction budget facilitates comparisons between models, but the unequal edge count relative to ground truth can influence graph metrics. All four graphs in Table~\ref{tab:topology} use the final population of 27,002 vertices, including the 3,490 newly observed users. In the historical inference context these new vertices are isolated. Its mean degree (52.165) therefore differs from the mean degree of the preceding standalone snapshot (59.908), which contains only 23,512 users.
+
+For an $n$-node directed graph with $m$ arcs, the reported mean total degree equals $2m/n$. For the remaining topology measures, reciprocal directed edges are collapsed into a \emph{simple undirected projection}. The average local clustering coefficient is $\bar C=n^{-1}\sum_v C_v$, where $C_v=2T_v/[d_v^{\prime}(d_v^{\prime}-1)]$ if the undirected degree $d_v^{\prime}\geq 2$, and zero otherwise. Here $T_v$ counts triangles incident to $v$. Louvain modularity~\cite{newman2006modularity,blondel2008fast} is
+\begin{equation}
+ Q=\frac{1}{2m'}\sum_{i,j}\left(A'_{ij}-\frac{d_i'd_j'}{2m'}\right)\mathbf 1[c_i=c_j],
+ \label{eq:modularity}
+\end{equation}
+where $A'$ denotes the undirected adjacency, $m'$ its edge count, $d_i'$ its degrees, and $c_i$ the detected community labels. The reported average shortest-path value is \emph{estimated} using breadth-first searches from 32 sampled sources within the largest connected component of the undirected projection. It is not exact directed all-pairs shortest-path length.
+
+\input{tables/test_topology.tex}
+\SAGEP{} produces fewer isolated vertices (2,172 versus 3,713), a larger weakly connected component (24,830 versus 23,289), and an estimated average path length numerically closer to the observed value (3.050 versus 3.092; observed 3.030). By contrast, the directed GraphSAGE reference model is closer to observed modularity (0.321 versus 0.344; observed 0.275) and mean clustering (0.0657 versus 0.1007; observed 0.0765). Thus better link ranking does not imply better fidelity on every structural metric. The source-to-source standard deviations of the sampled BFS means are 0.320 for the observed graph, 0.418 for GraphSAGE, and 0.383 for the popularity variant; small differences between estimated mean paths must therefore not be treated as statistically conclusive.
+
+An additional descriptive comparison is the historical context itself: its modularity (0.2718) is already numerically close to the observed modularity (0.2751). Adding many predicted links can therefore degrade an aggregate statistic relative to leaving the historical structure unchanged, even though connectivity increases. Moreover, the popularity variant has 654,395 undirected edges, compared with 648,922 in the observed projection, despite having fewer directed arcs overall. This difference is consistent with the differing amount of reciprocity in the reconstructed directed graphs, and reinforces the importance of separating directed edge retrieval from undirected structural measures.
+
+\begin{figure}[!htbp]
+\centering\includegraphics[width=.90\linewidth]{figures/heldout_topology_overview.pdf}
+\caption{Structural fidelity in the simple undirected projection: (a) Louvain modularity, (b) mean local clustering, (c) sampled average shortest-path length in the largest component, and (d) isolated vertices. Numerical closeness to the observed graph is descriptive, not a significance test.}
+\label{fig:topology-overview}
+\end{figure}
+
+\FloatBarrier
+\section{Illustrative link-prediction examples}
+\label{sec:examples}
+A directed link has a \textbf{source} (the follower, or \emph{from} account) and a \textbf{target} (the followed, or \emph{to} account). To make the examples easy to read, we use report-local labels such as ``New user A'' and ``Historical user A'' instead of internal node indices. The same label always denotes the same actual node within these examples, across both models. ``New'' means first observed in the final post snapshot; it does not mean a newly created account. These labels are illustrative pseudonyms, not actual names, user IDs, or anonymity guarantees.
+
+Table~\ref{tab:link-examples} shows four model--pair records selected from 16 previously extracted predictions (three distinct pairs in this table). All involve a new user following a historical user. Rank 1 means the highest score among all eligible pairs. The score is a sigmoid-transformed logit, not a calibrated probability. ``Observed?'' means whether the predicted link is present in the final snapshot; absence does not prove that the relationship will never form.
+
+\input{tables/test_examples.tex}
+\begin{figure}[!htbp]
+\centering\includegraphics[width=.94\linewidth]{figures/test_link_examples.pdf}
+\caption{One actual observed pair, with the same endpoints for both models. The popularity variant places this pair at rank 2 rather than rank 54.}
+\label{fig:examples}
+\end{figure}
+The shared observed pair New user A $\to$ Historical user A moves from rank 54 to rank 2 (Figure~\ref{fig:examples}). However, each model's rank-1 example in the table is unobserved, despite its high score. These examples illustrate ranking behavior rather than estimate accuracy; selection is conditioned on observed status and no new scoring or model tuning was performed.
+\FloatBarrier
+
+\section{Validity, leakage controls, and limitations}
+\label{sec:limits}
+\begin{enumerate}[leftmargin=*]
+\item \textbf{Timing and feature availability.} The post batches have disjoint observed date ranges, but follow-creation times and edge-list acquisition dates are unknown. Link persistence is assumed. The experiment conditions on arrival-snapshot text, so it does not forecast links before that content is observed or establish the order of posts and follow events.
+\item \textbf{Restricted cold-start task.} No new old-to-old links occur in the reconstructed transitions; this may reflect how the graph was assembled. Results do not generalize automatically to unrestricted temporal link prediction. Historical in-degree is zero for new destinations, contributing no distinction among them.
+\item \textbf{Imbalance and calibration.} Balanced training and diagnostic samples do not reflect the very low prevalence in the full candidate space. Sigmoid scores are not calibrated probabilities, and the popularity variant strongly favors new-to-old links.
+\item \textbf{Structural comparability.} Predicted and observed graphs have unequal edge counts. Clustering, modularity and path length are based on undirected projections, and path length is estimated from sampled sources.
+\item \textbf{Scope of the evidence.} Only two GraphSAGE variants were evaluated on the single held-out transition, using a fixed seed. The text-only comparator and degree heuristic were development-only baselines. No independent-restart uncertainty interval, cross-dataset significance claim, or universal superiority claim is made.
+\end{enumerate}
+
+\section{Discussion}
+\label{sec:discussion}
+\textbf{RQ1 --- Ranking performance.} Adding historical destination in-degree improves full MAP and global retrieval for the two evaluated models. The balanced-sample ROC-AUC of 0.8750 and global precision of 1.671\% are not contradictory: positives are extremely rare among all eligible pairs. The popularity variant achieves \PopularityMAPLift{} times the expected random full MAP, but still retrieves few of the observed links. This is a relative improvement, not evidence that the full future network has been recovered.
+
+\textbf{RQ2 --- Category-specific performance.} The gains are concentrated in new-to-old links, while the other two categories show weaker MAP. Historical in-degree provides no distinction among new destinations. On validation, the degree-only heuristic even outperformed the neural variant for new-to-old MAP. The text-only comparator also differs in parameter count and training schedule. Neither was evaluated on the final holdout; superiority over these alternatives is therefore not established.
+
+\textbf{RQ3 --- Structural fidelity.} Popularity improves connectivity and reduces isolated nodes, but the original directed GraphSAGE is closer to the observed clustering and modularity. The fixed edge budget, unequal density relative to the observed network and sampled path estimates limit the comparison. A better edge ranking does not automatically produce a more realistic network.
+
+\section{Reproducibility and data provenance}
+\label{sec:repro}
+The experimental protocol fixes seed 42, train-only feature standardization, independent initialization of each training stage, and validation-selected refit lengths (12 and 13 epochs). The final evaluation uses chunks of 8,192 candidate pairs and a common global budget of 100,000 links. Scores are ordered by descending logit, with ascending source and destination indices breaking global ties. Path-length estimates use 32 sampled sources. SHA-256 fingerprints of the inputs, checkpoints and outputs, together with the software versions and configurations, are retained separately. Hashes check integrity, not scientific correctness or public accessibility.
+
+The first held-out evaluation was interrupted by a computationally expensive candidate-membership check. The completed run uses an equivalent performance-only correction; the models, scores, ranking definitions and test policy were not changed. Figures and tables are derived from frozen evaluation outputs without new inference. Full training reproduction additionally requires the original snapshot data and configurations. The evaluation used Python 3.14.6, PyTorch 2.11.0 (CUDA 12.8 runtime), NumPy 2.5.5 and an NVIDIA GeForce RTX 5060 Laptop GPU. Fixed seeds do not guarantee bitwise-identical CUDA executions.
+
+\section{Conclusion and future work}
+\SAGEP{} improves held-out source-macro MAP by 55.2\% and finds 134.0\% more observed edges among the global Top-100,000 than the directed GraphSAGE reference model. The improvement observed in development is also present in the held-out transition, but is strongly concentrated in new$\to$old candidate edges. Graph-topology results are mixed, and snapshot timing, arrival-feature availability, class imbalance, and conditional cold-start settings limit what can be inferred about real-world link formation. The primary contribution is thus a carefully delimited, reproducible comparison of two directed inductive link-prediction systems, rather than a claim of fully recovering the future social network.
+
+\subsection{Future research directions}
+Further work should use time-stamped follow observations and verified graph acquisition cutoffs, independent test periods, multiple seeds, and held-out comparisons with text-only and degree-only baselines. Recency-aware text features and strategies for new destinations could address cold start. Calibration under realistic prevalence and topology comparisons at matched edge counts would clarify practical utility. These are future experiments, not modifications selected using the completed holdout.
+
+\clearpage
+\appendix
+\section{Additional evaluation details}
+\label{app:metrics}
+\small
+This appendix preserves the detailed metrics for reproducibility and is not required for the main performance comparison in Table~\ref{tab:main-summary}.
+\subsection{Analytical random-ranking reference}
+For a source with $n$ eligible destinations and $m>0$ observed positives, uniform random ranking has expected average precision
+\begin{equation}
+ \mathbb E[\ap]=\frac{H_n}{n}+\frac{(m-1)(n-H_n)}{n(n-1)},\qquad
+ H_n=\sum_{j=1}^n\frac1j,\quad n>1.
+\end{equation}
+For $n=m=1$, the expectation is one. The expression follows by conditioning on a positive at rank $j$: the expected number of earlier positives is $(j-1)(m-1)/(n-1)$. The expectation is affine in $m$ for fixed $n$, so aggregate cohort counts suffice. In the final test, 6,714 historical positive sources have 3,490 candidates each and 50,831 positive links in total; 2,593 new positive sources have 27,001 candidates each and 65,796 positives in total. The positive-source-weighted expectation is \RandomFullMAP{}. This uses the same 9,307 positive sources as the measured MAP. Separately, expected global hits are $100{,}000\times116{,}627/176{,}290{,}370\approx66.15$. These descriptive references use frozen aggregate counts, without further inference or model selection.
+
+\subsection{Truncated and category-restricted MAP}
+For the reported truncated metric, the normalization is explicitly
+\begin{equation}
+ \ap@K(u)=\frac{1}{\min(K,n_u^+)}
+ \sum_{j=1}^{\min(K,|\mathcal C(u)|)}\operatorname{rel}_u(j)
+ \frac{\sum_{i=1}^{j}\operatorname{rel}_u(i)}{j},\qquad n_u^+>0.
+ \label{eq:apk}
+\end{equation}
+MAP@10, MAP@50, and MAP@100 are macro-averages of this per-source measure. Category-restricted MAP repeats this calculation with a \emph{different candidate set and positive-source denominator}; it is not directly interchangeable with full MAP. Per-source precision at $K$ divides the hits by $\min(K,|\mathcal C(u)|)$, while recall divides them by $n_u^+$ for positive sources. Macro precision includes all evaluated sources; macro recall includes only positive sources.
+
+
+\begin{table}[!htbp]
+\centering\small
+\caption{Supplementary test metrics, complementing Table~\ref{tab:main-summary}. MAP@K uses the complete candidate ranking per source; AP, precision and recall below use the balanced sample.}
+\begin{tabular}{lrr}
+\toprule
+Metric & GraphSAGE & GraphSAGE + Popularity \\
+\midrule
+MAP@10 & 0.002520 & 0.009852 \\
+MAP@50 & 0.001963 & 0.005691 \\
+MAP@100 & 0.002198 & 0.005652 \\
+\midrule
+Sampled AP & 0.8424 & 0.8527 \\
+Sampled precision & 0.7191 & 0.7502 \\
+Sampled recall & 0.9138 & 0.8933 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\begin{table}[htbp]
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\caption{Final-test category composition. Selected/observed gives the number of selected links and the subset observed among the global Top-100,000, not category-restricted ranking.}
+\label{tab:category-counts}
+\begin{tabular}{lrrrr}
+\toprule
+Category & Eligible pairs & True additions & GraphSAGE & G. + popularity \\
+\midrule
+Old $\to$ new & 82,056,880 & 50,831 & 51,086 / 270 & 4,304 / 11 \\
+New $\to$ old & 82,056,880 & 62,313 & 48,914 / 444 & 95,696 / 1,660 \\
+New $\to$ new & 12,176,610 & 3,483 & 0 / 0 & 0 / 0 \\
+\midrule
+Total & 176,290,370 & 116,627 & 100,000 / 714 & 100,000 / 1,671 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\subsection{Balanced binary diagnostics}
+For $P$ sampled positives and $N$ sampled negatives, with scores $s_i^+$ and $s_j^-$, ROC-AUC gives half credit to ties:
+\begin{equation}
+ \mathrm{AUC}=\frac{1}{PN}\sum_{i=1}^P\sum_{j=1}^N
+ \left(\mathbf{1}[s_i^+>s_j^-]+\tfrac12\mathbf{1}[s_i^+=s_j^-]\right).
+\end{equation}
+Sampled global AP groups tied scores at each distinct descending threshold $g$:
+\begin{equation}
+ \mathrm{AP}_{\mathrm{sample}}=\sum_g (R_g-R_{g-1})P_g,
+\end{equation}
+where $P_g$ and $R_g$ are precision and recall at threshold $g$ and $R_0=0$ before any predictions. This is a global sampled statistic, not the source-macro MAP. At the final fixed threshold, let $TP$, $FP$ and $FN$ denote the corresponding counts. Then $P=TP/(TP+FP)$, $R=TP/(TP+FN)$ and $F_1=2TP/(2TP+FP+FN)$, with zero used when a denominator is zero. The sampled metrics are conditional on the category-stratified negative sampling design; even ROC-AUC can depend on the sampled negative distribution.
+
+
+
+\clearpage
+\normalsize
+\begin{thebibliography}{99}
+\bibitem{hamilton2017inductive}
+W. L. Hamilton, R. Ying, and J. Leskovec, ``Inductive Representation Learning on Large Graphs,'' \emph{Advances in Neural Information Processing Systems}, 2017.
+\bibitem{sanh2019distilbert}
+V. Sanh, L. Debut, J. Chaumond, and T. Wolf, ``DistilBERT, a distilled version of BERT: smaller, faster, cheaper and lighter,'' \emph{arXiv preprint arXiv:1910.01108}, 2019.
+\bibitem{newman2006modularity}
+M. E. J. Newman, ``Modularity and community structure in networks,''
+\emph{Proceedings of the National Academy of Sciences}, vol. 103, no. 23,
+pp. 8577--8582, 2006. doi:10.1073/pnas.0601602103.
+\bibitem{blondel2008fast}
+V. D. Blondel, J.-L. Guillaume, R. Lambiotte, and E. Lefebvre,
+``Fast unfolding of communities in large networks,''
+\emph{Journal of Statistical Mechanics: Theory and Experiment},
+vol. 2008, no. 10, P10008, 2008. doi:10.1088/1742-5468/2008/10/P10008.
+\bibitem{liben2007link}
+D. Liben-Nowell and J. Kleinberg, ``The link-prediction problem for social networks,'' \emph{Journal of the American Society for Information Science and Technology}, vol. 58, no. 7, pp. 1019--1031, 2007. \href{https://doi.org/10.1002/asi.20591}{doi:10.1002/asi.20591}.
+\bibitem{gilmer2017message}
+J. Gilmer, S. S. Schoenholz, P. F. Riley, O. Vinyals, and G. E. Dahl, ``Neural Message Passing for Quantum Chemistry,'' \emph{Proceedings of ICML}, PMLR 70, pp. 1263--1272, 2017. \url{https://proceedings.mlr.press/v70/gilmer17a.html}.
+\bibitem{ou2016hope}
+M. Ou, P. Cui, J. Pei, Z. Zhang, and W. Zhu, ``Asymmetric Transitivity Preserving Graph Embedding,'' \emph{Proceedings of ACM SIGKDD}, pp. 1105--1114, 2016. \href{https://doi.org/10.1145/2939672.2939751}{doi:10.1145/2939672.2939751}.
+\bibitem{kumar2019jodie}
+S. Kumar, X. Zhang, and J. Leskovec, ``Predicting Dynamic Embedding Trajectory in Temporal Interaction Networks,'' \emph{Proceedings of ACM SIGKDD}, 2019. \url{https://arxiv.org/abs/1908.01207}.
+\bibitem{rossi2020tgn}
+E. Rossi, B. Chamberlain, F. Frasca, D. Eynard, F. Monti, and M. Bronstein, ``Temporal Graph Networks for Deep Learning on Dynamic Graphs,'' \emph{arXiv preprint arXiv:2006.10637}, 2020. \url{https://arxiv.org/abs/2006.10637}.
+\bibitem{poursafaei2022evaluation}
+F. Poursafaei, S. Huang, K. Pelrine, and R. Rabbany, ``Towards Better Evaluation for Dynamic Link Prediction,'' \emph{Advances in Neural Information Processing Systems}, vol. 35, 2022. \url{https://arxiv.org/abs/2207.10128}.
+\bibitem{barabasi1999scaling}
+A.-L. Barab\'asi and R. Albert, ``Emergence of scaling in random networks,'' \emph{Science}, vol. 286, no. 5439, pp. 509--512, 1999. \href{https://doi.org/10.1126/science.286.5439.509}{doi:10.1126/science.286.5439.509}.
+\end{thebibliography}
+\end{document}
