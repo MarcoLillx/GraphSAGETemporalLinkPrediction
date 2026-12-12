@@ -1,3 +1,17 @@
-.git
-Dockerfile*
-.gitignore
+# Allowlist: source code only. Never copy datasets, embeddings, checkpoints or reports.
+**
+!Dockerfile
+!Dockerfile.gpu
+!requirements.docker.txt
+!graphsage/
+!graphsage/**/
+!graphsage/**/*.py
+!graphsage/*.py
+!bert_encoding_temporal.py
+!verify_embeddings.py
+!analyze_temporal_graphs.py
+!prepare_graphsage_data.py
+!verify_graphsage_conversion.py
+!audit_synthetic_snapshots.py
+**/__pycache__/
+**/*.pyc
