@@ -1,0 +1,566 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[english]{babel}
+\usepackage{lmodern,amsmath,amssymb,booktabs,graphicx,microtype,geometry,xcolor,hyperref,enumitem,caption}
+\usepackage{tikz,pgfplots,fancyhdr,float}
+\usetikzlibrary{arrows.meta,positioning}
+\pgfplotsset{compat=1.18}
+\geometry{left=2.25cm,right=2.25cm,top=2.15cm,bottom=2.15cm,headheight=14pt}
+\definecolor{ink}{HTML}{234A65}
+\definecolor{ochre}{HTML}{B2773E}
+\definecolor{softgray}{HTML}{7D8790}
+\hypersetup{colorlinks=true,linkcolor=ink,citecolor=ink,urlcolor=ink,pdftitle={Inductive Temporal Directed Link Prediction with GraphSAGE},pdfauthor={Marco Angelo Lillo}}
+\setlength{\parindent}{1.2em}
+\setlength{\parskip}{2pt plus 1pt}
+\setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
+\setlength{\floatsep}{9pt plus 2pt minus 2pt}
+\setlength{\intextsep}{9pt plus 2pt minus 2pt}
+\setlist{itemsep=1pt,topsep=3pt,leftmargin=*}
+\captionsetup{font=small,labelfont=bf,skip=5pt}
+\pagestyle{fancy}\fancyhf{}\fancyhead[L]{\small Big Data Case Study -- A.Y. 2025/26}\fancyhead[R]{\small Marco Angelo Lillo}\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+\newcommand{\OO}{\mathrm{old}}
+\newcommand{\NN}{\mathrm{new}}
+\newcommand{\MAP}{\operatorname{MAP}}
+\newcommand{\norm}{\operatorname{Norm}_2}
+\pgfplotsset{academic/.style={width=\linewidth,height=4.2cm,axis line style={black!65},tick label style={font=\footnotesize},label style={font=\footnotesize},legend style={font=\footnotesize,draw=none,fill=none},ymajorgrids=true,grid style={black!12},enlarge x limits=0.12}}
+\title{\vspace{-1.5cm}\textbf{Inductive Temporal Directed Link Prediction\\with GraphSAGE}\\[4pt]\large A Concise Case Study of Real and Synthetic Networks}
+\author{Marco Angelo Lillo\\[2pt]\small Supervisor: Francesco Benedetti\\\small Big Data Case Study -- A.Y. 2025/26}
+\date{December 2026}
+\begin{document}
+\begin{center}
+{\LARGE\bfseries Inductive Temporal Directed Link Prediction\\[2pt] with GraphSAGE\par}
+\vspace{4pt}
+{\large A Concise Case Study of Real and Synthetic Networks\par}
+\vspace{9pt}
+{\large Marco Angelo Lillo\par}
+{\small Supervisor: Francesco Benedetti\\Big Data Case Study -- A.Y. 2025/26\\December 2026\par}
+\end{center}
+\vspace{2pt}
+\thispagestyle{plain}
+
+\begin{abstract}
+This case study evaluates GraphSAGE for directed link prediction on six cumulative snapshots of a real social network and transfers the learned models to 9,900 synthetic users. A snapshot-based training protocol simulates unseen users by masking their incident edges. Across five successive evaluations, overall mean average precision (MAP) and global Top-100K hits exceed random-ranking references. However, the final evaluation retrieves only 680 of 116,627 observed additions from 176,290,370 eligible pairs. An earlier transition-based experiment with destination popularity improves retrieval but concentrates predictions on historical destinations. Synthetic generation compares two frozen real-data checkpoints, progressive and single-block admission, and the inclusion of real--synthetic links. At an equal budget of 110,344 synthetic edges, user coverage ranges from 16.52\% to 37.92\%, with reciprocity above 90\%. The results show that preserving density is insufficient for structural fidelity. No observed synthetic links are available for assessing predictive accuracy. Detailed structural and sensitivity analyses are provided in the appendices.
+\end{abstract}
+\noindent\textbf{Keywords:} GraphSAGE, temporal link prediction, inductive learning, synthetic networks.
+
+\section{Introduction}
+Link prediction ranks plausible relationships from network structure and node attributes \cite{liben}. GraphSAGE \cite{hamilton} can represent previously unseen users through shared feature-based neighborhood aggregation rather than learned user identities. This project asks two questions: how effectively can a model trained on a cumulative real graph retrieve newly observed links, and how does the same learned model behave when generating a synthetic network? The first question is evaluated against observed links; the second is evaluated through structural properties and controlled comparisons, not predictive accuracy.
+
+\section{Data and temporal protocol}
+The real dataset contains 182,545 posts from 27,002 users across six observation periods (Table~\ref{tab:data}). Edges are directed from follower to followed; the graph is cumulative and excludes duplicates and self-loops. A newly observed user first appears in the supplied posts, not necessarily at account creation. As follow-event timestamps are unavailable, the graph represents first observation of links rather than their exact creation times.
+\begin{table}[H]
+\centering\small
+\caption{Cumulative real-data snapshots. The period and post counts describe the incremental observations; the numbers of users and edges describe the cumulative graph.}
+\label{tab:data}
+\begin{tabular}{llrrrr}
+\toprule
+Snapshot & Observation period & Users & New users & Directed edges & New posts\\\midrule
+$T_1$ & 2016--2021 & 9,929 & -- & 44,918 & 18,926\\
+$T_2$ & 2022 & 14,548 & 4,619 & 116,023 & 13,108\\
+$T_3$ & 2023 & 17,834 & 3,286 & 221,273 & 13,376\\
+$T_4$ & 2024 & 20,198 & 2,364 & 342,751 & 13,400\\
+$T_5$ & Jan--Jun 2025 & 23,512 & 3,314 & 704,282 & 44,878\\
+$T_6$ & Jul 1--Aug 2, 2025 & 27,002 & 3,490 & 820,909 & 78,857\\\bottomrule
+\end{tabular}
+\end{table}
+Let $G_t=(V_t,E_t)$ be the cumulative graph at snapshot $T_t$. The task ranks ordered pairs involving at least one user first observed at $T_{t+1}$. In the supplied reconstruction all newly observed edges satisfy this condition. If $a$ users are historical and $b$ are newly observed, the candidate count is $2ab+b(b-1)$, excluding self-loops. In the final evaluation, $a=23{,}512$ and $b=3{,}490$, yielding 176,290,370 candidates and 116,627 observed additions (0.0662\%).
+
+The main experiment follows a \textbf{train--evaluate--merge--retrain} protocol (Figure~\ref{fig:schedule}). A fresh model is trained on $G_t$ and frozen before evaluating $T_{t+1}$. Arrival users enter the inference graph as isolated nodes, with text available through the arrival period. Newly observed edges are not supplied to the encoder. The next training run uses the observed cumulative graph $G_{t+1}$, not the predicted links. The five iterations start with $G_1$ and end with evaluation on $T_6$.
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,font=\small]
+\foreach \j in {1,...,6}{\node[font=\small\bfseries] at ({2.1+1.93*(\j-1)},1.05) {$T_{\j}$};}
+\foreach \i in {1,...,5}{
+\node[anchor=east] at (1.05,{0.45-0.44*(\i-1)}) {Iteration \i};
+\pgfmathsetmacro{\rowy}{0.45-0.44*(\i-1)}
+\draw[draw=ink!65,fill=ink!12] (1.225,{\rowy-0.18}) rectangle ({2.975+1.93*(\i-1)},{\rowy+0.18});
+\node[inner sep=0pt] at ({2.1+0.965*(\i-1)},\rowy) {Train $G_{\i}$};
+\foreach \j in {1,...,6}{
+\ifnum\j=\numexpr\i+1\relax
+\node[draw=ochre,fill=ochre!20,minimum width=1.75cm,minimum height=0.36cm,inner sep=0pt] at ({2.1+1.93*(\j-1)},\rowy) {Evaluate};
+\else\ifnum\j>\numexpr\i+1\relax
+\node[text=softgray] at ({2.1+1.93*(\j-1)},\rowy) {--};
+\fi\fi}}
+\end{tikzpicture}
+\caption{Expanding batch schedule. Each continuous training block represents a single cumulative graph $G_t$ containing all observations through $T_t$, followed by evaluation on $T_{t+1}$; the blocks do not represent separate supervised transitions.}
+\label{fig:schedule}
+\end{figure}
+
+\section{Model and training}
+\subsection{Textual features and directed GraphSAGE}
+Each post is encoded using frozen DistilBERT (\texttt{distilbert-base-cased}) \cite{sanh}, with truncation at 512 tokens. Token embeddings are averaged over the attention mask, including special tokens but excluding padding. The post vectors are then averaged per user over all available posts to obtain 768 features. Feature standardization is fitted on the current training snapshot only, with a standard-deviation floor of $10^{-4}$.
+
+The directed GraphSAGE encoder uses two layers with 128 output dimensions each. Rather than sampling a fixed number of neighbors, it aggregates all available incoming and outgoing neighbors separately, using sparse adjacency operations. At layer $k$, the two neighborhood means $m_{v,-}^{(k)}$ and $m_{v,+}^{(k)}$ are calculated from the previous-layer representations after dropout. An empty neighborhood contributes a zero vector. The update is expressed in three steps:
+\begin{equation}
+\begin{aligned}
+a_v^{(k)} &= [\widetilde h_v^{(k-1)}\|m_{v,-}^{(k)}\|m_{v,+}^{(k)}],\\[3pt]
+r_v^{(k)} &= \operatorname{ReLU}(W_k a_v^{(k)}+b_k),\\[3pt]
+h_v^{(k)} &= \norm(r_v^{(k)}),\qquad k=1,2.
+\end{aligned}
+\label{eq:update}
+\end{equation}
+Here $\|$ denotes concatenation, $\widetilde h_v^{(k-1)}$ is the user's own representation after dropout, $W_k,b_k$ are learned parameters, and $\norm$ denotes numerically safe $\ell_2$ normalization. Thus an isolated new user's embedding depends on the learned transformations of their own text features. The ordered decoder combines the source and destination embeddings with their absolute difference and elementwise product, producing 512 input features. A 128-unit hidden layer with ReLU and dropout produces a link logit. Its sigmoid is a ranking score, not a calibrated probability.
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[font=\small,node distance=7mm,block/.style={draw=ink!75,rounded corners=2pt,align=center,minimum height=1.05cm,inner sep=5pt},arr/.style={-{Stealth[length=2mm]},thick,draw=ink!80}]
+\node[block] (a) {User posts\\DistilBERT};
+\node[block,right=of a] (b) {Mean text\\768 features};
+\node[block,right=of b] (c) {Directed mean\\GraphSAGE $\times 2$};
+\node[block,right=of c] (d) {$z_u,z_v$\\128 each};
+\node[block,right=of d] (e) {Ordered MLP\\Link logit};
+\draw[arr] (a)--(b);\draw[arr] (b)--(c);\draw[arr] (c)--(d);\draw[arr] (d)--(e);
+\node[draw=softgray,align=center,below=5mm of c,font=\footnotesize,inner sep=3pt] (g) {Historical or masked\\adjacency};
+\draw[arr] (g)--(c);
+\end{tikzpicture}
+\caption{Overview of the feature-based directed architecture. The same encoder parameters are shared by all nodes; the decoder operates on ordered pairs.}
+\label{fig:architecture}
+\end{figure}
+\subsection{Learning from a single snapshot}
+To simulate new users during training, approximately 20\% of nodes are sampled at each epoch. Their incident edges are removed from the message-passing graph and used as positive labels. Unique directed nonedges involving at least one masked endpoint are sampled in a category-stratified 1:1 ratio. Both observed context edges and masked positives are excluded from the negatives. The encoder and decoder minimize binary cross-entropy with logits. A new seeded mask and negative sample are drawn each epoch.
+
+All five batch runs use 40 fixed epochs, AdamW (learning rate $10^{-3}$, weight decay $10^{-4}$), gradient clipping at 1, dropout 0.1 and seed 42. Each epoch performs one full-graph optimizer update with chunked pair scoring. No arrival-snapshot performance is used for epoch selection. In the final run on $T_5$, training loss falls from 0.693575 to 0.384523; this measures the masking objective, not generalization. The full historical adjacency is restored for evaluation. Appendix~\ref{app:methods} provides the formal definitions and training curve.
+
+\section{Real-network results}
+\subsection{Evaluation and main findings}
+All eligible destinations are ranked for each source. Full MAP averages per-source average precision over sources with at least one observed addition. Global Top-100K selects the 100,000 highest-scoring directed pairs across sources; hits count how many of these are observed. Random-ranking expectations provide descriptive references. A separate balanced diagnostic sample of 10,000 positives and 10,000 negatives is used for ROC-AUC, average precision (AP) and F1 (threshold 0.5 for batch models). These diagnostic measures are not estimates of complete-space precision \cite{poursafaei}.
+\begin{table}[H]
+\centering\small\setlength{\tabcolsep}{4.7pt}
+\caption{Evaluation results for the five batch iterations. Candidate counts are expressed in millions. Sampled metrics use the balanced diagnostic set, whereas MAP and global retrieval use the complete candidate space.}
+\label{tab:main}
+\begin{tabular}{lrrrrr}
+\toprule
+Metric & $T_1\to T_2$ & $T_2\to T_3$ & $T_3\to T_4$ & $T_4\to T_5$ & $T_5\to T_6$\\\midrule
+Candidates (M) & 113.05 & 106.40 & 89.91 & 144.85 & 176.29\\
+Observed additions & 71,105 & 105,250 & 121,478 & 361,531 & 116,627\\
+Full MAP & .017433 & .012559 & .011863 & .011327 & .006039\\
+Expected random MAP & .002563 & .003806 & .005438 & .005689 & .003523\\
+MAP / random & 6.80 & 3.30 & 2.18 & 1.99 & 1.71\\
+Top-100K hits & 1,005 & 1,952 & 1,745 & 1,839 & 680\\
+Expected random hits & 62.9 & 98.9 & 135.1 & 249.6 & 66.2\\
+Global precision (\%) & 1.005 & 1.952 & 1.745 & 1.839 & .680\\
+Global recall (\%) & 1.413 & 1.855 & 1.436 & .509 & .583\\
+Global F1 (\%) & 1.175 & 1.902 & 1.576 & .797 & .628\\\midrule
+Sampled ROC-AUC & .8060 & .8427 & .8645 & .8230 & .8598\\
+Sampled AP & .8264 & .8455 & .8575 & .8057 & .8327\\
+Sampled F1 & .7179 & .7539 & .7912 & .7546 & .8079\\\bottomrule
+\end{tabular}
+\end{table}
+Overall MAP and global hits exceed random expectations in every iteration, but the relative MAP advantage decreases from 6.80 to 1.71. The final model retrieves 680 observed links (global precision 0.68\%), versus about 66 expected under random selection, despite a sampled ROC-AUC of 0.8598. The changing arrival populations and candidate prevalence prevent attributing the performance trend solely to accumulating training data.
+\begin{figure}[H]
+\centering
+\begin{minipage}{.49\linewidth}\centering
+\begin{tikzpicture}
+\begin{axis}[academic,ybar,bar width=7pt,ymin=0,ymax=.02,ylabel={Full MAP},symbolic x coords={I,II,III,IV,V},xtick=data,legend style={at={(.5,1.02)},anchor=south,legend columns=2,font=\scriptsize,draw=none},xlabel={Iteration}]
+\addplot[draw=ink,fill=ink] coordinates {(I,.01743333) (II,.01255884) (III,.01186250) (IV,.01132728) (V,.00603894)};
+\addplot[draw=softgray,fill=softgray!45] coordinates {(I,.00256327) (II,.00380600) (III,.00543820) (IV,.00568934) (V,.00352342)};
+\legend{GraphSAGE,Random}
+\end{axis}
+\end{tikzpicture}
+\end{minipage}\hfill
+\begin{minipage}{.49\linewidth}\centering
+\begin{tikzpicture}
+\begin{axis}[academic,ymin=.65,ymax=.95,ylabel={Sampled metric},symbolic x coords={I,II,III,IV,V},xtick=data,legend style={at={(.5,1.02)},anchor=south,legend columns=3,font=\scriptsize,draw=none},xlabel={Iteration}]
+\addplot[ink,thick,mark=*] coordinates {(I,.805963)(II,.842724)(III,.864544)(IV,.822985)(V,.859784)};
+\addplot[softgray,thick,dashed,mark=square*] coordinates {(I,.826393)(II,.845547)(III,.857526)(IV,.805672)(V,.832654)};
+\addplot[ochre,thick,mark=triangle*] coordinates {(I,.717949)(II,.753889)(III,.791201)(IV,.754605)(V,.807946)};
+\legend{AUC,AP,F1}
+\end{axis}
+\end{tikzpicture}
+\end{minipage}
+\caption{Exhaustive per-source ranking (left) and balanced-sample binary diagnostics (right). Iterations I--V correspond to the successive arrival snapshots $T_2$--$T_6$.}
+\label{fig:ranking}
+\end{figure}
+The highest category MAP is consistently obtained for new-to-old links. Yet the global ranking selects no new-to-new pair in any iteration, even when within-category ranking exceeds its random reference. The predicted graph retains historical links and adds the Top-100K selections. Although some aggregate properties resemble the observed graph, only 406 of 3,490 arrival users (11.63\%) participate in the final predictions. Detailed category rankings, structural metrics and illustrative real pairs are in Appendix~\ref{app:real}.
+
+\subsection{Retrospective comparison with transition-based supervision}
+An earlier experiment trained on observed additions between snapshots rather than masking a single graph. During development, the best epochs were selected by sampled validation ROC-AUC on $T_4\to T_5$, after training on the first three transitions. Standard GraphSAGE selected 12 epochs, while the destination-popularity variant selected 13. Both were refitted from scratch on the first four transitions through $T_5$ using these fixed budgets, without further early stopping or access to the final test transition during training. This differs from the primary batch protocol, which uses 40 predetermined epochs per graph. The additional decoder feature is $\log(1+d_t^{\mathrm{in}}(v))$, the log-transformed historical in-degree of destination $v$.
+\begin{table}[H]
+\centering\small\setlength{\tabcolsep}{7pt}
+\caption{Retrospective comparison on the same arrival snapshot $T_6$. All configurations rank 176,290,370 eligible pairs with a global selection budget of 100,000.}
+\label{tab:comparison}
+\begin{tabular}{lrrr}
+\toprule
+& Snapshot batch & Transition-based & Transition-based\\
+Metric & GraphSAGE & GraphSAGE & + Popularity\\\midrule
+Final training epochs & 40 & 12 & 13\\\midrule
+Full MAP & .006039 & .006695 & .010388\\
+Top-100K hits & 680 & 714 & 1,671\\
+Global precision (\%) & .680 & .714 & 1.671\\
+Global recall (\%) & .583 & .612 & 1.433\\
+Global F1 (\%) & .628 & .659 & 1.543\\
+Sampled ROC-AUC & .8598 & .8691 & .8750\\
+Sampled AP & .8327 & .8424 & .8527\\
+Sampled F1 & .8079 & .8048 & .8155\\\bottomrule
+\end{tabular}
+\end{table}
+Within the earlier experiment, popularity increases MAP by 55.2\% and global hits by a factor of 2.34, but the gain is concentrated in new-to-old links (1,660 of the 1,671 hits). Neither variant selects new-to-new pairs. Differences in supervision, normalization and optimization prevent treating the comparison with the batch model as a controlled ablation. The batch protocol remains the main experiment.
+
+\section{Transfer to synthetic networks}
+\subsection{Experimental design}
+The three synthetic batches contain 103,531 posts and share the same 9,900 account identifiers. To simulate arrival, a seeded SHA-256 ordering (seed 42) partitions the users into three groups of 3,300, admitted in $S_1,S_2,S_3$. Each admitted user's text features use posts through the current batch, including pre-admission posts but no subsequent text. In single-block generation all users enter simultaneously with their final $S_3$ features.
+
+The original transfer model is trained on the cumulative real graph $G_6$ with the 40-epoch masking protocol. The controls reuse the batch checkpoint trained on $G_5$. Both checkpoints and their feature standardizers remain frozen. For $T_5$-based generation the checkpoint, normalizer and initial real graph derive exclusively from $T_5$. No additional real features or observed edges from $T_6$ enter its inference. The aggregate density of $T_6$ is used solely as a common budget reference.
+
+The original $T_6$ progressive experiment is compared with three controls: $T_6$ single-block, $T_5$ progressive and $T_5$ single-block. Two scenarios are evaluated for each configuration:
+\begin{itemize}
+\item \textbf{A: synthetic only.} Generate synthetic-to-synthetic links, with no mixed links in the context.
+\item \textbf{B: mixed.} Also generate links in both directions between real and synthetic users.
+\end{itemize}
+In progressive generation, previously selected synthetic edges and, in B, mixed edges enter the next scoring context. The new users are isolated during scoring, and all observed real edges are preserved. In single-block generation no generated edges enter the context until all selections have been made.
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[font=\small,block/.style={draw=ink!75,rounded corners=2pt,align=center,inner sep=5pt,minimum height=0.85cm},arr/.style={-{Stealth[length=2mm]},thick,draw=ink!80}]
+\node[block,fill=ink!8,minimum width=4.0cm] (m5) at (-3,1.8) {Frozen model $T_5$};
+\node[block,fill=ink!8,minimum width=4.0cm] (m6) at (3,1.8) {Frozen model $T_6$};
+\node[block] (p5) at (-4.65,0) {Progressive\\$S_1\to S_2\to S_3$};
+\node[block] (b5) at (-1.35,0) {Single block\\9,900 users};
+\node[block] (p6) at (1.35,0) {Progressive\\$S_1\to S_2\to S_3$};
+\node[block] (b6) at (4.65,0) {Single block\\9,900 users};
+\foreach \x/\y in {m5/p5,m5/b5,m6/p6,m6/b6}{\draw[arr] (\x.south)--(\y.north);}
+\foreach \x in {p5,b5,p6,b6}{\node[below=2mm of \x,font=\footnotesize] {Scenarios A/B};}
+\end{tikzpicture}
+\caption{Experimental design for synthetic generation: two frozen checkpoints, two admission modes and two scenarios. All configurations use the same final synthetic population and edge budget.}
+\label{fig:controls}
+\end{figure}
+\subsection{Selection budget}
+Global ranking excluded new-to-new links in the real experiment. To avoid this outcome in generation, the highest logits are selected separately by eligible connection category, using budgets proportional to the common density reference $\rho_{\mathrm{ref}}=820{,}909/(27{,}002\cdot27{,}001)\simeq0.001126$. All configurations contain 110,344 synthetic edges; the mixed budget is 524,172 for $T_5$ and 601,980 for $T_6$. The single-block budget matches the cumulative progressive budget, with one global synthetic-to-synthetic selection. Identical synthetic selections are reused in the single-block controls and the first progressive $T_5$ stage. This fixes edge counts, not degrees or probabilities. Appendix~\ref{app:synthetic} gives the category budgets and candidate counts.
+
+\section{Synthetic results and interpretation}
+No ground-truth social links are available for the supplied synthetic dataset. We therefore compare coverage (the fraction of non-isolated users), reciprocity (the fraction of arcs with a reverse arc), degree inequality (Gini coefficient, from 0 for equality toward 1 for concentration) and edge-set overlap (Jaccard similarity, from 0 for disjoint sets to 1 for identical sets). More detailed metrics use the simple undirected projection, including Louvain modularity \cite{blondel}.
+\begin{figure}[H]
+\centering
+\begin{minipage}{.49\linewidth}\centering
+\begin{tikzpicture}
+\begin{axis}[academic,ybar,bar width=10pt,ymin=0,ymax=50,ylabel={Coverage (\%)},symbolic x coords={Prog A,Prog B,Block},xtick=data,legend style={at={(.5,1.02)},anchor=south,legend columns=2,font=\scriptsize}]
+\addplot[fill=ink,draw=ink] coordinates {(Prog A,24.6263)(Prog B,37.0505)(Block,30.8990)};
+\addplot[fill=ochre,draw=ochre] coordinates {(Prog A,37.9192)(Prog B,20.4646)(Block,16.5152)};
+\legend{$T_5$,$T_6$}
+\end{axis}
+\end{tikzpicture}
+\end{minipage}\hfill
+\begin{minipage}{.49\linewidth}\centering
+\begin{tikzpicture}
+\begin{axis}[academic,ybar,bar width=10pt,ymin=0,ymax=1,ylabel={Degree Gini},symbolic x coords={Real,Prog A,Prog B,Block},xtick=data,legend style={at={(.5,1.02)},anchor=south,legend columns=2,font=\scriptsize}]
+\addplot[fill=ink,draw=ink] coordinates {(Real,.802970)(Prog A,.928925)(Prog B,.932474)(Block,.940417)};
+\addplot[fill=ochre,draw=ochre] coordinates {(Real,.808080)(Prog A,.932171)(Prog B,.947501)(Block,.950989)};
+\legend{$T_5$,$T_6$}
+\end{axis}
+\end{tikzpicture}
+\end{minipage}
+\caption{Synthetic user coverage (left) and total-degree inequality (right). The real graphs provide the degree-inequality references. Coverage refers only to the induced synthetic subgraphs.}
+\label{fig:syn-structure}
+\end{figure}
+\textbf{Coverage depends on the model and context.} In progressive generation, adding mixed links changes synthetic coverage from 24.63\% to 37.05\% for $T_5$, but from 37.92\% to 20.46\% for $T_6$. Single-block coverage is 30.90\% and 16.52\%, respectively. Single-block A and B have identical synthetic edges because all synthetic nodes are initially isolated. Progressive generation exceeds single-block coverage for both $T_6$ scenarios, but only for B with $T_5$.
+
+\textbf{Matching density does not ensure structural fidelity.} All synthetic configurations have Gini coefficients of 0.929--0.951 and reciprocity above 90\%, compared with Gini of 0.803--0.808 and reciprocity of about 42\% in the real networks. The top 99 synthetic users account for 35.46--51.24\% of total degree. These patterns persist in single-block generation, so progressive feedback cannot be their sole cause.
+
+\textbf{The real training snapshot matters.} For equivalent generation modes, the $T_5$ and $T_6$ synthetic edge sets share only about 10--15\% of their union (Jaccard). The mixed networks have modularity and estimated path lengths relatively close to the observed graphs but substantially higher reciprocity and inequality. Only the $T_6$ single-block mixed configuration directly connects synthetic users who would otherwise be isolated (38 users). Full metrics and overlaps are in Appendix~\ref{app:synthetic}.
+
+\textbf{Text and graph context both affect scores.} The cosine similarity of selected pairs is not consistently higher than that of nonselected references. Shuffling synthetic features within admission groups changes model scores and rankings; a same-pair comparison also shows different scores when its graph context changes. These are sensitivity and qualitative results, not estimates of causal contributions or predictive accuracy. Appendix~\ref{app:features} reports the full experiments and examples.
+
+\clearpage
+\section{Discussion, limitations and conclusion}
+The real-data results distinguish balanced-sample discrimination from exhaustive link retrieval. The synthetic experiments show that the learned model, admission schedule and prior mixed links affect network structure, even under a fixed final synthetic-edge budget. A universal preference for progressive generation is not supported. The high reciprocity and degree concentration across all configurations motivate future degree-aware or diversity-constrained selection.
+
+The real graph is reconstructed from first observations rather than follow-event timestamps, and arrival-period text is available at inference. The final real snapshot had already been used in the earlier transition-based experiment, so the comparison is retrospective rather than a new blind holdout. Synthetic admission is simulated; the real encoder revision cannot be independently matched to the synthetic encoder. Only one training seed per checkpoint is used. Comparing $T_5$ with $T_6$ jointly changes learned parameters, standardization and real context; comparing admission modes changes text availability, neighborhoods and quotas. In particular, the common $T_6$ density is retrospective design information, not an input feature for the $T_5$ model. Without synthetic ground truth, the structural findings cannot establish link accuracy. Future work should test independent snapshots, multiple seeds and controlled selection alternatives.
+
+Reproducibility is supported by saved checkpoints, feature matrices, admission assignments, histories, selected edges and integrity manifests. All 16 generation stages were verified before computing the final metrics. Detailed conventions and environment information are retained in the appendices. Integrity checks establish consistency of artifacts, not independent replication of exhaustive scoring.
+
+{\small
+\begin{thebibliography}{5}\setlength{\itemsep}{0pt}\setlength{\parsep}{0pt}
+\bibitem{liben} D. Liben-Nowell and J. Kleinberg. The link-prediction problem for social networks. \emph{Journal of the American Society for Information Science and Technology}, 58(7):1019--1031, 2007.
+\bibitem{hamilton} W. L. Hamilton, R. Ying, and J. Leskovec. Inductive representation learning on large graphs. \emph{Advances in Neural Information Processing Systems}, 2017.
+\bibitem{sanh} V. Sanh, L. Debut, J. Chaumond, and T. Wolf. DistilBERT, a distilled version of BERT: smaller, faster, cheaper and lighter. \emph{arXiv:1910.01108}, 2019.
+\bibitem{poursafaei} F. Poursafaei, S. Huang, K. Pelrine, and R. Rabbany. Towards better evaluation for dynamic link prediction. \emph{Advances in Neural Information Processing Systems}, 2022.
+\bibitem{blondel} V. D. Blondel, J.-L. Guillaume, R. Lambiotte, and E. Lefebvre. Fast unfolding of communities in large networks. \emph{Journal of Statistical Mechanics: Theory and Experiment}, P10008, 2008.
+\end{thebibliography}}
+
+
+
+\clearpage
+\appendix
+\section*{Technical appendices}
+The following sections provide supporting definitions, detailed tables and sensitivity analyses for the main case study.
+\section{Model and evaluation details}\label{app:methods}
+\subsection{Formal definitions}
+For arrival set $A_{t+1}=V_{t+1}\setminus V_t$, the eligible set and observed additions are
+\begin{align*}
+\mathcal C_t&=\{(u,v)\in V_{t+1}^2:u\ne v,\ u\in A_{t+1}\text{ or }v\in A_{t+1}\},\\
+P_t&=E_{t+1}\setminus E_t,\qquad P_t\subseteq\mathcal C_t.
+\end{align*}
+Historical-to-historical pairs are excluded because no observed additions of this type occur in the supplied reconstruction, not because such links are impossible in practice. For posts $\mathcal P_t(v)$ observed through $T_t$, with embeddings $e(p)\in\mathbb R^{768}$, the raw user representation is
+\[x_v^{(t)}=\frac{1}{|\mathcal P_t(v)|}\sum_{p\in\mathcal P_t(v)}e(p).\]
+After standardization, the input to the encoder is $h_v^{(0)}$. For the incoming and outgoing neighborhoods $\mathcal N^{\pm}(v)$, the means used in Eq.~\ref{eq:update} are
+\[m_{v,\pm}^{(k)}=\frac{1}{|\mathcal N^{\pm}(v)|}\sum_{w\in\mathcal N^{\pm}(v)}\widetilde h_w^{(k-1)},\qquad \widetilde h^{(k-1)}=\operatorname{Dropout}(h^{(k-1)}),\]
+with zero means for empty neighborhoods. With $z_v=h_v^{(2)}$, the ordered decoder representation is
+\[q_{uv}=[z_u\|z_v\||z_u-z_v|\|z_u\odot z_v]\in\mathbb R^{512}.\]
+For the sampled mask $M\subset V_t$, training labels and message-passing edges are separated by
+\[P_t^{\mathrm{mask}}=\{(u,v)\in E_t:u\in M\text{ or }v\in M\},\qquad E_t^{\mathrm{context}}=E_t\setminus P_t^{\mathrm{mask}}.\]
+The binary cross-entropy objective on masked positives and sampled negatives $\mathcal D_t$ is
+\[\mathcal L_t=-\frac{1}{|\mathcal D_t|}\sum_{(u,v,y)\in\mathcal D_t}\big[y\log\sigma(s_{uv})+(1-y)\log(1-\sigma(s_{uv}))\big].\]
+A masked edge may reappear in the context in another epoch, but never when it is a masked target. This is simulated cold-start supervision, not a within-snapshot validation set.
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[academic,width=.83\linewidth,height=4.3cm,xlabel={Training epoch},ylabel={Binary cross-entropy loss},xmin=1,xmax=40,ymin=.35,ymax=.72,xtick={1,10,20,30,40},legend pos=north east]
+\addplot[ink,very thick,mark=none] coordinates {(1,0.69357502) (2,0.68994218) (3,0.68609715) (4,0.68121297) (5,0.67401003) (6,0.66658692) (7,0.65779326) (8,0.64931304) (9,0.64009131) (10,0.63124057) (11,0.61822047) (12,0.60744281) (13,0.59970589) (14,0.58719759) (15,0.57526359) (16,0.56209110) (17,0.54962651) (18,0.54065112) (19,0.52847132) (20,0.51826691) (21,0.50607968) (22,0.49757040) (23,0.48927657) (24,0.47529899) (25,0.46878319) (26,0.45774410) (27,0.45270175) (28,0.43804147) (29,0.42699724) (30,0.43187602) (31,0.41464499) (32,0.41833620) (33,0.40768218) (34,0.40468829) (35,0.40439382) (36,0.39202895) (37,0.38895878) (38,0.38830251) (39,0.38470060) (40,0.38452266)};
+\end{axis}
+\end{tikzpicture}
+\caption{Training loss for the final batch model learned on $T_5$, over all 40 recorded epochs. The mask and the negative sample vary across epochs.}
+\label{fig:loss}
+\end{figure}
+\subsection{Ranking measures and random reference}
+For source $u$, $r_{u,k}\in\{0,1\}$ marks an observed link at rank $k$ out of $n_u$ candidates, and $m_u=\sum_{k=1}^{n_u}r_{u,k}$. With $U^+=\{u:m_u>0\}$,
+\[\operatorname{AP}(u)=\frac1{m_u}\sum_{k=1}^{n_u}r_{u,k}\frac{\sum_{j=1}^k r_{u,j}}k,\qquad \MAP=\frac1{|U^+|}\sum_{u\in U^+}\operatorname{AP}(u).\]
+For a global selection of $K$ pairs and $H_t$ observed hits, precision is $H_t/K$, recall $H_t/|P_t|$ and F1 $2H_t/(K+|P_t|)$. For uniform random ranking of $n>1$ candidates with $m>0$ positives and $H_n=\sum_{j=1}^n1/j$,
+\[\mathbb E[\operatorname{AP}_{\mathrm{rand}}]=\frac{H_n}{n}+\frac{(m-1)(n-H_n)}{n(n-1)}.\]
+The random MAP averages these expectations across positive sources; expected global hits are $K|P_t|/|\mathcal C_t|$. These are descriptive expectations, not significance tests. Sampled metrics use a balanced sample and are reported separately from exhaustive ranking.
+
+\section{Detailed real-network results}\label{app:real}
+\subsection{Directional ranking and examples}
+Category MAP restricts each source ranking to destinations of the specified category and averages over sources with a positive in that category. It is not the category contribution to global Top-100K. In the final iteration old-to-new and new-to-new MAP are below their random references, whereas new-to-old MAP is 8.87 times its reference.
+\begin{table}[H]
+\centering\small\setlength{\tabcolsep}{5pt}
+\caption{Category-restricted MAP and relative MAP against the category-specific random reference (in parentheses).}
+\label{tab:cat}
+\begin{tabular}{lrrr}
+\toprule
+Iteration & Old $\to$ new & New $\to$ old & New $\to$ new\\\midrule
+I & .003069 (0.94$\times$) & .054709 (27.09$\times$) & .003358 (0.97$\times$)\\
+II & .006476 (1.39$\times$) & .033616 (16.00$\times$) & .007855 (1.45$\times$)\\
+III & .007556 (1.19$\times$) & .032110 (13.72$\times$) & .008885 (1.12$\times$)\\
+IV & .009486 (1.53$\times$) & .024791 (7.45$\times$) & .011550 (1.28$\times$)\\
+V & .003648 (0.83$\times$) & .012765 (8.87$\times$) & .002443 (0.70$\times$)\\\bottomrule
+\end{tabular}
+\end{table}
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[academic,width=.88\linewidth,height=4.0cm,ybar stacked,bar width=14pt,ymin=0,ymax=100,ylabel={Share of selected pairs (\%)},symbolic x coords={I,II,III,IV,V},xtick=data,legend style={at={(.5,1.01)},anchor=south,legend columns=3,font=\scriptsize,draw=none}]
+\addplot[fill=ink,draw=ink] coordinates {(I,34.449)(II,45.056)(III,39.794)(IV,67.202)(V,65.694)};
+\addplot[fill=ochre!85,draw=ochre] coordinates {(I,65.551)(II,54.944)(III,60.206)(IV,32.798)(V,34.306)};
+\addplot[fill=softgray!50,draw=softgray] coordinates {(I,0)(II,0)(III,0)(IV,0)(V,0)};
+\legend{Old to new,New to old,New to new}
+\end{axis}
+\end{tikzpicture}
+\caption{Composition of the global Top-100K predictions. No new-to-new pair is selected in any of the five iterations, despite such pairs being eligible.}
+\label{fig:composition}
+\end{figure}
+In $T_6$, 65,694 old-to-new and 34,306 new-to-old predictions contain 428 and 252 observed additions, respectively; none of 3,483 new-to-new additions is selected. Table~\ref{tab:examples} illustrates three pairs involving the same newly observed user; these are not representative cases.
+\begin{table}[H]
+\centering\small
+\caption{Selected final-snapshot predictions. H denotes a historical user and N an arrival user; the aliases are local to this table. ``Observed'' refers to the reconstructed arrival graph.}
+\label{tab:examples}
+\begin{tabular}{llrrl}
+\toprule
+Source & Destination & Global rank & Sigmoid score & Observed\\\midrule
+H$_1$ & N$_1$ & 1 & .9391 & No\\
+H$_2$ & N$_1$ & 62 & .9364 & Yes\\
+N$_1$ & H$_3$ & 989 & .9349 & Yes\\\bottomrule
+\end{tabular}
+\end{table}
+\subsection{Structural evaluation}
+Each predicted graph retains the historical adjacency and adds 100,000 selected arcs. The historical graph is extended with isolated arrival nodes for comparison on the same vertex set. Mean total degree is $2|E|/|V|$. Louvain modularity, clustering and shortest paths use the simple undirected projection. Mean path length is estimated from 32 sampled sources in the largest weak component.
+\begin{table}[H]
+\centering\small\setlength{\tabcolsep}{4.5pt}
+\caption{Observed (O) and predicted (P) network properties across the five arrival snapshots. Both graphs in each row use the same vertex set.}
+\label{tab:topology}
+\begin{tabular}{lrrrr}
+\toprule
+Arrival & Mean degree O/P & Modularity O/P & Clustering O/P & Isolates O/P\\\midrule
+$T_2$ & 15.95 / 19.92 & .355 / .229 & .066 / .046 & 3,938 / 7,735\\
+$T_3$ & 24.81 / 24.23 & .336 / .267 & .072 / .056 & 3,622 / 6,795\\
+$T_4$ & 33.94 / 31.81 & .321 / .276 & .075 / .065 & 3,215 / 5,779\\
+$T_5$ & 59.91 / 37.66 & .280 / .289 & .074 / .065 & 1,359 / 6,137\\
+$T_6$ & 60.80 / 59.57 & .275 / .270 & .076 / .067 & 1,433 / 4,443\\\bottomrule
+\end{tabular}
+\end{table}
+\begin{table}[H]
+\centering\small
+\caption{Detailed structural comparison on the final population of 27,002 users. The historical column includes newly observed users as isolated nodes.}
+\label{tab:lasttop}
+\begin{tabular}{lrrr}
+\toprule
+Property & Historical & Observed & Predicted\\\midrule
+Directed edges & 704,282 & 820,909 & 804,282\\
+Mean total degree & 52.165 & 60.804 & 59.572\\
+Estimated mean shortest path & 3.107 & 3.030 & 3.113\\
+Modularity & .2718 & .2751 & .2701\\
+Average clustering & .0647 & .0765 & .0671\\
+Isolated nodes & 4,849 & 1,433 & 4,443\\
+Largest weak component (nodes) & 22,153 & 25,569 & 22,559\\\bottomrule
+\end{tabular}
+\end{table}
+The final predicted mean degree and modularity are close to the observed values, but the historical graph already has comparable modularity. The estimated mean path is slightly farther from the observed value than the historical estimate. All predicted graphs contain more isolates than their corresponding observed graphs.
+
+\section{Detailed synthetic-network results}\label{app:synthetic}
+\subsection{Admission and generation budgets}
+\begin{table}[H]
+\centering\small
+\caption{Synthetic admission schedule. Contributing posts count only text belonging to users admitted by the indicated snapshot.}
+\label{tab:syn-data}
+\begin{tabular}{lrrrr}
+\toprule
+Snapshot & Batch posts & New users & Cumulative users & Contributing posts\\\midrule
+$S_1$ & 34,902 & 3,300 & 3,300 & 11,703\\
+$S_2$ & 34,372 & 3,300 & 6,600 & 46,280\\
+$S_3$ & 34,257 & 3,300 & 9,900 & 103,531\\\bottomrule
+\end{tabular}
+\end{table}
+For each enabled category $c$ with $N_{j,c}$ eligible ordered pairs at stage $j$, the budget is $K_{j,c}=\lfloor\rho_{\mathrm{ref}}N_{j,c}+1/2\rfloor$. The complete eligible sets are ranked with deterministic ties by ascending pair index; identical synthetic selections are reused where applicable. No selected edge changes embeddings within the same scoring stage. Candidates are processed in chunks. Single-block selection uses the sums of progressive budgets (one synthetic category, two mixed directions).
+\begin{table}[H]
+\centering\small\setlength{\tabcolsep}{6pt}
+\caption{Progressive generation budgets using the shared $T_6$ density reference. Synthetic budgets apply to both scenarios and both checkpoints; mixed budgets apply only to B.}
+\label{tab:syn-budgets}
+\begin{tabular}{lrrrrr}
+\toprule
+Stage & Old syn.\ $\to$ new & New $\to$ old syn. & New $\to$ new & Mixed ($T_5$) & Mixed ($T_6$)\\\midrule
+$S_1$ & 0 & 0 & 12,258 & 174,724 & 200,660\\
+$S_2$ & 12,262 & 12,262 & 12,258 & 174,724 & 200,660\\
+$S_3$ & 24,523 & 24,523 & 12,258 & 174,724 & 200,660\\\midrule
+Total & 36,785 & 36,785 & 36,774 & 524,172 & 601,980\\\bottomrule
+\end{tabular}
+\end{table}
+The cumulative candidate counts are 98,000,100 for A and 632,639,700 for B with $T_6$, and 98,000,100 and 563,537,700 with $T_5$. These counts describe the eligible spaces, not necessarily distinct score computations when selections are reused. The $T_6$ transfer loss decreases from 0.693501 to 0.384079; the reused $T_5$ batch checkpoint has final loss 0.384523. The new-to-new category is independent of prior mixed context when new nodes are isolated, whereas cross-stage connections can differ.
+\subsection{Structural metrics and connectivity}
+For total degree $d_v=d_v^{\mathrm{in}}+d_v^{\mathrm{out}}$ and sorted degrees $d_{(i)}$, the Gini coefficient is
+\[\operatorname{Gini}(d)=\frac{\sum_{i=1}^{n}(2i-n-1)d_{(i)}}{n\sum_{i=1}^{n}d_{(i)}}.\]
+All users, including isolates, enter degree and coverage statistics. The top 1\% share uses the highest-degree $\lceil0.01n\rceil$ vertices. Clustering and Louvain modularity (resolution 1, seed 42) use the simple undirected projection. Mean path length uses 32 sampled sources (seed 42) in the largest weak component. Canonical edge ordering improves Louvain repeatability.
+\begin{table}[H]
+\centering\small\setlength{\tabcolsep}{3.4pt}
+\caption{Final synthetic-only network metrics (all 9,900 users and 110,344 directed edges). Block denotes the identical synthetic subgraphs from A and B. Coverage and reciprocity are percentages; Top 1\% is the share of total degree. Clust., Mod. and Path refer to undirected clustering, modularity and estimated mean shortest path.}
+\label{tab:syn-metrics}
+\begin{tabular}{lrrrrrrrr}
+\toprule
+Network & Connected & Cov. & Recip. & Gini & Top 1\% & Clust. & Mod. & Path\\\midrule
+$T_5$ Prog. A & 2,438 & 24.63 & 93.51 & 0.929 & 42.44 & 0.177 & 0.452 & 2.24\\
+$T_5$ Prog. B & 3,668 & 37.05 & 94.52 & 0.932 & 49.08 & 0.288 & 0.374 & 2.43\\
+$T_5$ Block & 3,059 & 30.90 & 91.07 & 0.940 & 51.24 & 0.273 & 0.255 & 1.98\\
+$T_6$ Prog. A & 3,754 & 37.92 & 92.28 & 0.932 & 39.12 & 0.125 & 0.410 & 2.51\\
+$T_6$ Prog. B & 2,026 & 20.46 & 92.44 & 0.948 & 35.46 & 0.125 & 0.328 & 2.57\\
+$T_6$ Block & 1,635 & 16.52 & 90.18 & 0.951 & 37.17 & 0.119 & 0.206 & 2.23\\
+\bottomrule
+\end{tabular}
+\end{table}
+All six distinct synthetic graphs have median total degree zero, and their largest weak components contain all non-isolated synthetic users. The real top-1\% degree shares are approximately 13.52--14.33\%, compared with 35.46--51.24\% for synthetic graphs.
+\begin{table}[H]
+\centering\small\setlength{\tabcolsep}{3.3pt}
+\caption{Complete mixed networks compared with their corresponding observed real graphs. Coverage and reciprocity are percentages; modularity, clustering and sampled paths refer to the undirected projection.}
+\label{tab:mixed}
+\begin{tabular}{lrrrrrrrr}
+\toprule
+Network & Nodes & Edges & Cov. & Recip. & Gini & Clust. & Mod. & Path\\\midrule
+Real $T_5$ & 23,512 & 704,282 & 94.22 & 41.62 & 0.803 & 0.074 & 0.280 & 3.11\\
+$T_5$ Prog. B & 33,412 & 1,338,798 & 77.28 & 66.29 & 0.880 & 0.138 & 0.269 & 3.10\\
+$T_5$ Block B & 33,412 & 1,338,798 & 75.46 & 65.61 & 0.887 & 0.133 & 0.270 & 3.09\\
+Real $T_6$ & 27,002 & 820,909 & 94.69 & 41.90 & 0.808 & 0.076 & 0.275 & 3.03\\
+$T_6$ Prog. B & 36,902 & 1,533,233 & 74.78 & 65.16 & 0.880 & 0.088 & 0.280 & 2.98\\
+$T_6$ Block B & 36,902 & 1,533,233 & 73.82 & 64.31 & 0.887 & 0.084 & 0.287 & 3.04\\
+\bottomrule
+\end{tabular}
+\end{table}
+\begin{table}[H]
+\centering\small
+\caption{Connectivity of synthetic users within each final complete mixed network. Groups are disjoint and sum to 9,900.}
+\label{tab:mixed-coverage}
+\begin{tabular}{lrrrr}
+\toprule
+Network & Synthetic only & Mixed only & Both & Isolated\\\midrule
+$T_5$ Prog. B & 2,723 & 0 & 945 & 6,232\\
+$T_5$ Block B & 2,474 & 0 & 585 & 6,841\\
+$T_6$ Prog. B & 890 & 0 & 1,136 & 7,874\\
+$T_6$ Block B & 849 & 38 & 786 & 8,227\\
+
+\bottomrule
+\end{tabular}
+\end{table}
+No originally isolated real user becomes connected in the four mixed configurations. The large mixed budgets primarily add connections incident to users already connected within their own population. Because observed real edges are retained, mixed-network similarity to the real graphs is not independent validation of generated links.
+\subsection{Edge-set agreement}
+The Jaccard similarity of two directed edge sets is $J(F,F')=|F\cap F'|/|F\cup F'|$. In the original $T_6$ experiment, A and B share 12,258 synthetic edges at $S_1$; cumulative Jaccard is 0.444 at $S_2$ and 0.319 at $S_3$ (53,409 shared edges). New-to-new selections remain identical at each stage. The mixed-edge Jaccard between progressive and single-block B is 0.116 for $T_5$ and 0.076 for $T_6$.
+\begin{table}[H]
+\centering\small
+\caption{Selected comparisons of final synthetic edge sets. All sets contain 110,344 directed edges. Single-block A and B coincide within each checkpoint.}
+\label{tab:overlap}
+\begin{tabular}{lrrr}
+\toprule
+Comparison & $T_5$ Jaccard & $T_6$ Jaccard & Cross-model Jaccard\\\midrule
+Progressive A vs B & .2300 & .3193 & --\\
+Progressive A vs Block & .1273 & .1419 & --\\
+Progressive B vs Block & .1513 & .1217 & --\\
+$T_5$ vs $T_6$ Progressive A & -- & -- & .1036\\
+$T_5$ vs $T_6$ Progressive B & -- & -- & .1518\\
+$T_5$ vs $T_6$ Block & -- & -- & .1276\\\bottomrule
+\end{tabular}
+\end{table}
+For single-block generation, the synthetic-only difference between checkpoints arises from the learned transformations and standardizers, since the raw synthetic features are the same and all synthetic nodes are isolated. In progressive generation, accumulated generated neighborhoods also affect the scores.
+
+\section{Textual feature sensitivity and qualitative examples}\label{app:features}
+Two further analyses use the original frozen $T_6$ progressive configurations without retraining or changing any selected edge set. Their aim is to assess whether the selected links can be explained by direct textual similarity and how sensitive the model is to the assignment of textual attributes.
+
+\subsection{Cosine similarity at the first synthetic snapshot}
+At $S_1$ every synthetic user is isolated during scoring. We compare all 12,258 selected synthetic pairs with an equally sized uniform sample of distinct nonselected pairs and with 12,258 source-matched nonselected observations (sampled with replacement). The source-matched reference controls for the source frequency of the selections. Nonselected pairs are not known negative links. Cosine similarity is computed for both the raw user vectors and their standardized versions, using the frozen $T_6$ standardizer.
+
+\begin{table}[H]
+\centering\small
+\caption{Mean textual cosine similarity and mean model logit at $S_1$. Each group has 12,258 observations; the selected pairs are identical in A and B.}
+\label{tab:cosine}
+\begin{tabular}{lrrr}
+\toprule
+Group & Raw cosine & Standardized cosine & Logit\\\midrule
+Selected & .969965 & .774192 & $-2.375573$\\
+Uniform nonselected & .971520 & .788069 & $-2.970623$\\
+Source-matched nonselected & .968706 & .766530 & $-2.827388$\\\bottomrule
+\end{tabular}
+\end{table}
+
+The selected mean cosine is slightly higher than the source-matched reference but lower than the uniform reference, for both representations. Thus a simple monotonic cosine-similarity explanation is inadequate. The model learns nonlinear transformations of standardized text and an ordered decoder; even without neighbor messages, its ranking need not match direct text similarity. The results are descriptive and the score difference is expected from Top-$K$ selection.
+
+\subsection{Feature permutation with fixed adjacency}
+We next permute the synthetic text vectors within their admission groups, holding the real-user features, original adjacency at each scoring stage and model weights fixed. For each of $S_2,S_3$, scenarios A and B, and each of the three synthetic connection categories, a fixed panel contains 2,048 selected and 2,048 uniformly sampled nonselected pairs. Three within-group permutations (seeds 42, 43 and 44) yield 36 comparisons, with 147,456 permuted score observations. We recompute embeddings and logits, rather than merely shuffle scores. The original logits are reproduced with a maximum absolute discrepancy below $10^{-6}$ before perturbation. Measures include the mean absolute logit change, Spearman correlation between original and permuted rankings, and Jaccard similarity of the panel-specific top 2,048 pairs.
+
+\begin{table}[H]
+\centering\small
+\caption{Feature permutation sensitivity, averaged over the three synthetic categories and three permutation seeds for each scenario and stage. These are sample-panel ranking measures, not exhaustive Top-$K$ comparisons.}
+\label{tab:permutation}
+\begin{tabular}{llrrr}
+\toprule
+Scenario & Stage & Mean absolute logit change & Spearman & Panel Top-$K$ Jaccard\\\midrule
+A & $S_2$ & .527 & .419 & .553\\
+B & $S_2$ & .431 & .515 & .699\\
+A & $S_3$ & .501 & .335 & .479\\
+B & $S_3$ & .324 & .515 & .726\\\bottomrule
+\end{tabular}
+\end{table}
+
+The large score and ranking changes in Table~\ref{tab:permutation} show that the learned model depends on the assignment of textual attributes. The ranking is generally more stable in B for the cross-stage categories: at $S_3$, their mean Spearman correlation is approximately 0.805 in B versus 0.536 in A, and the respective mean panel Top-$K$ overlaps are 0.936 and 0.567. For new-to-new pairs, where both endpoints are isolated, the results are identical across scenarios; mean Spearman is $-0.035$ at $S_2$ and $-0.066$ at $S_3$, with panel Jaccard 0.322 and 0.305. These contrasts are consistent with the role of neighborhood context. They do not quantify a causal percentage attributable to text or structure, because the panels for cross-stage categories differ across scenarios, the permuted feature assignment can be atypical, and the analysis does not measure mixed-pair sensitivity.
+
+\subsection{Illustrative semantic and contextual predictions}
+The following cases are actual selected or sampled pairs, not a representative sample. Synthetic user IDs are local numerical aliases.
+
+\begin{table}[H]
+\centering\small\setlength{\tabcolsep}{5pt}
+\caption{Selected examples from the $T_6$ feature analysis. Cosine is computed on standardized text vectors; sigmoid values are ranking scores, not calibrated link probabilities.}
+\label{tab:syn-examples}
+\begin{tabular}{lllr rl}
+\toprule
+Stage & Pair & Scenario & Cosine & Sigmoid & Selected\\\midrule
+$S_1$ & 00922 $\to$ 02336 & A/B & .90670 & .08280 & Yes\\
+$S_1$ & 02994 $\to$ 01550 & A/B & .93859 & .05770 & No\\
+$S_1$ & 02036 $\to$ 01382 & A/B & .84365 & .13226 & Yes\\
+$S_1$ & 01382 $\to$ 02036 & A/B & .84365 & .13065 & Yes\\
+$S_3$ & 05979 $\to$ 09056 & A & .85349 & .15084 & Yes\\
+$S_3$ & 05979 $\to$ 09056 & B & .85349 & .67914 & Yes\\\bottomrule
+\end{tabular}
+\end{table}
+
+The first two rows of Table~\ref{tab:syn-examples} illustrate that a sampled nonselected pair can have a higher cosine than a selected pair. A reciprocal example involves users 02036 and 01382, who both write provocative political posts criticizing liberals and progressives. Example excerpts are ``ruin our economy'' and ``Woke safe spaces now infesting MY hometown?'' respectively. Their raw cosine is 0.98147, and both directions are selected in A and B, with different scores. This is compatible with a semantic homophily interpretation but does not establish that the shared topic causes selection.
+
+The final pair, 05979 $\to$ 09056, is selected in both scenarios at $S_3$. Although the raw textual features and model parameters are unchanged, its logit rises from $-1.72805$ in A to 0.74981 in B (sigmoid 0.15084 to 0.67914). This concrete example isolates a difference in the pre-scoring graph context for the same pair; it complements the permutation results by showing that text similarity alone cannot determine a progressive prediction.
+
+
+\subsection{Reproducibility details}
+The final batch iteration records Python 3.14.6, PyTorch 2.11.0 with CUDA 12.8 support and NumPy 2.5.5. The final comparative analysis uses Python 3.14.6, NumPy 2.5.5, SciPy 1.18.1 and NetworkX 3.7. Training checkpoints are saved before evaluation reads the next snapshot; recorded fingerprints match the next training inputs and code fingerprints match across evaluations. The synthetic analysis verifies all 16 completed stages and evaluates eight synthetic configurations, four complete mixed networks and two real references, reusing metrics for identical edge sets. Seeded sampling and canonical ordering support repeatability, but library/device differences can affect numerical results or Louvain partitions.
+
+\end{document}

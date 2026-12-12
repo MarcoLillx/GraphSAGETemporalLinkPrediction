@@ -1,0 +1,19 @@
+\begin{table}[htbp]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\caption{Validation-only model and ranking-policy comparison on the same
+144,851,626 eligible candidates (2024 to Jan--Jun 2025). The quoted scores
+were used for development decisions, not as held-out test results.}
+\label{tab:validation-selection}
+\begin{tabular}{lrrr}
+\toprule
+Model or policy & Full MAP & Top-100k hits & Top-100k precision \\
+\midrule
+GraphSAGE & 0.011755 & 2,148 & 2.148\% \\
+DistilBERT + MLP (development baseline) & 0.011162 & 2,129 & 2.129\% \\
+GraphSAGE + popularity, global & \textbf{0.013245} & \textbf{3,470} & \textbf{3.470\%} \\
+GraphSAGE + popularity, category quotas & 0.013245 & 2,599 & 2.599\% \\
+\bottomrule
+\end{tabular}
+\end{table}
