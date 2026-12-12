@@ -11,14 +11,15 @@ import os
 import tempfile
 from pathlib import Path
 
+from bert_encoding_temporal import MODEL_NAME, MAX_LENGTH, EMBEDDING_DIM
+
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent
 NAMES = tuple(f'batch_{i}_synthetic.tsv' for i in range(3))
 SEED = 42
-DIM = 768
-MODEL = 'distilbert-base-cased'
-MAX_LENGTH = 512
+DIM = EMBEDDING_DIM
+MODEL = MODEL_NAME
 PROTOCOL = 'synthetic_user_admission_v1'
 
 
@@ -157,21 +158,14 @@ def aggregate(out, batches, indices, size, get_block, chunk_size, plan):
     return result
 
 
-def encoder_identity(tokenizer, model, device, helper):
-    import torch, transformers
-    h = hashlib.sha256()
-    for name, tensor in sorted(model.state_dict().items()):
-        h.update(name.encode()+b'\0')
-        a = tensor.detach().cpu().contiguous().numpy()
-        h.update(str((a.shape,a.dtype)).encode()+b'\0')
-        h.update(memoryview(a).cast('B'))
-    return dict(model=MODEL, revision=getattr(model.config,'_commit_hash',None), weights_sha256=h.hexdigest(),
-                tokenizer_vocab_sha256=hashlib.sha256(json_bytes(tokenizer.get_vocab())).hexdigest(),
-                tokenizer_class=type(tokenizer).__name__, special_tokens=tokenizer.special_tokens_map,
-                do_lower_case=getattr(tokenizer,'do_lower_case',None),
-                pooling='last_hidden_state_attention_mask_mean', max_length=MAX_LENGTH, embedding_dim=DIM,
-                device=device, torch=torch.__version__, transformers=transformers.__version__, numpy=np.__version__,
-                helper_sha256=sha(Path(helper.__file__)), script_sha256=sha(Path(__file__)))
+def encoder_identity(tokenizer, model, device, helper, model_name, revision, max_length):
+    """Use the same encoder fingerprint as the real-data pipeline."""
+    identity = helper.encoder_identity(tokenizer, model, device, model_name,
+                                       revision, max_length)
+    helper.validate_encoder_identity(identity)
+    identity.update(helper_sha256=sha(Path(helper.__file__)),
+                    script_sha256=sha(Path(__file__)))
+    return identity
 
 
 def self_test():
@@ -209,12 +203,18 @@ def main():
     p.add_argument('--dataset-dir',type=Path,default=ROOT/'dataset'/'synthetic_snapshots')
     p.add_argument('--output-dir',type=Path,default=ROOT/'embeddings'/'synthetic_snapshots')
     p.add_argument('--device',choices=('cuda','cpu','auto'),default='auto')
+    p.add_argument('--model-name', default=MODEL_NAME)
+    p.add_argument('--revision', default=None, help='Optional Hub branch, tag or commit')
+    p.add_argument('--max-length', type=int, default=MAX_LENGTH)
+    p.add_argument('--real-encoder-manifest', type=Path, help='Optional real embedding manifest for encoder compatibility checks')
+    p.add_argument('--local-files-only', action='store_true', help='Use the local model cache only')
     p.add_argument('--batch-size',type=int,default=16)
     p.add_argument('--save-every',type=int,default=1024)
     args=p.parse_args()
     if args.self_test:
         self_test(); return
     if args.batch_size<1 or args.save_every<1: p.error('Positive batch and block sizes required')
+    if not 1 <= args.max_length <= MAX_LENGTH: p.error('Invalid maximum sequence length')
     batches,sources,users=read_inputs(args.dataset_dir)
     if len(users)!=9900 or [len(b) for b in batches]!=[34902,34372,34257]:
         raise ValueError('Counts differ from the audited supplied dataset; review input version')
@@ -227,11 +227,26 @@ def main():
         raise ValueError('Use a dedicated synthetic output directory')
     if args.smoke or args.encode:
         import bert_encoding_temporal as helper
-        tokenizer,model,device=helper.load_encoder(MODEL,args.device)
+        tokenizer, model, device = helper.load_encoder(
+            args.model_name, args.device, revision=args.revision,
+            local_files_only=args.local_files_only)
+        identity = encoder_identity(tokenizer, model, device, helper, args.model_name,
+                                    args.revision, args.max_length)
+        real_manifest_hash = None
+        real_revision_verified = False
+        if args.real_encoder_manifest is not None:
+            real_manifest_hash = sha(args.real_encoder_manifest)
+            real_identity = helper.read_encoder_identity(args.real_encoder_manifest)
+            if sha(args.real_encoder_manifest) != real_manifest_hash:
+                raise ValueError('Real encoder manifest changed while being read')
+            helper.check_encoder_compatibility(identity, real_identity)
+            real_revision_verified = (identity['resolved_revision'] is not None and
+                                      identity['resolved_revision'] == real_identity.get('resolved_revision'))
+            print('[ENCODER MATCH] Real and synthetic encoder identity fields match.')
         if args.smoke:
             for i,rows in enumerate(batches):
                 part=rows[:16]
-                x=helper.encode_chunk([r[2] for r in part],tokenizer,model,device,args.batch_size,MAX_LENGTH)
+                x=helper.encode_chunk([r[2] for r in part],tokenizer,model,device,args.batch_size,args.max_length)
                 checked_vectors(x,len(part))
                 print(f'[SMOKE OK] Batch {i}: {x.shape}; no output saved',flush=True)
             return
@@ -241,10 +256,13 @@ def main():
     immutable(out/'user_assignment.csv',assignment_bytes(indices,size))
     if args.prepare:
         print(f'[PREPARED] {out}; no encoder or graph generation'); return
-    identity=encoder_identity(tokenizer,model,device,helper)
     identity.update(batch_size=args.batch_size,save_every=args.save_every,plan_sha256=sha(out/'admission_plan.json'),assignment_sha256=sha(out/'user_assignment.csv'))
-    immutable(out/'encoder_manifest.json',json_bytes(identity))
+    identity.update(real_encoder_manifest_sha256=real_manifest_hash)
     cache=out/'post_cache'
+    encoder_manifest=out/'encoder_manifest.json'
+    if not encoder_manifest.exists() and (any(cache.glob('*.npz')) or any(out.glob('synthetic_features_S*.npz')) or (out/'manifest.json').exists()):
+        raise ValueError('Existing features/cache have no encoder identity; use a fresh output directory')
+    immutable(encoder_manifest,json_bytes(identity))
     def get_block(i,start,rows):
         end=start+len(rows)
         path=cache/f'batch_{i}_{start:06d}_{end:06d}.npz'
@@ -255,17 +273,21 @@ def main():
                 x=checked_vectors(f['vectors'],len(rows))
             print(f'[CACHE] Batch {i}: {end:,}/{len(batches[i]):,}',flush=True)
         else:
-            x=checked_vectors(helper.encode_chunk([r[2] for r in rows],tokenizer,model,device,args.batch_size,MAX_LENGTH),len(rows))
+            x=checked_vectors(helper.encode_chunk([r[2] for r in rows],tokenizer,model,device,args.batch_size,args.max_length),len(rows))
             atomic(path,lambda f: np.savez(f,post_ids=ids,vectors=x))
             print(f'[ENCODED] Batch {i}: {end:,}/{len(batches[i]):,}',flush=True)
         return x
     snapshots=aggregate(out,batches,indices,size,get_block,args.save_every,plan)
     if any(sha(args.dataset_dir/s['file'])!=s['sha256'] for s in sources):
         raise RuntimeError('Input changed during feature generation; do not use outputs')
+    if args.real_encoder_manifest and sha(args.real_encoder_manifest) != real_manifest_hash:
+        raise ValueError('Real encoder manifest changed during feature generation')
     immutable(out/'manifest.json',json_bytes(dict(protocol=PROTOCOL,plan_sha256=identity['plan_sha256'],
               assignment_sha256=identity['assignment_sha256'],encoder_manifest_sha256=sha(out/'encoder_manifest.json'),
               encoded_posts=plan['total_posts'],snapshots=snapshots,features_standardized=False,
-              graph_generated=False,real_encoder_revision_verified=False)))
+              graph_generated=False,real_encoder_revision_verified=real_revision_verified,
+              real_encoder_identity_verified=real_manifest_hash is not None,
+              real_encoder_manifest_sha256=real_manifest_hash)))
     print(f'[COMPLETE] {out}; raw synthetic features only; no links generated',flush=True)
 
 

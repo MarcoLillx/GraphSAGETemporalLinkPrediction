@@ -24,7 +24,6 @@ import numpy as np
 
 from bert_encoding_temporal import (
     EMBEDDING_DIM,
-    MODEL_NAME,
     POOLING,
     ROOT,
     SNAPSHOTS,
@@ -101,14 +100,14 @@ def verify_manifest(manifest: dict, sources: list[dict], output_dir: Path,
     require(manifest.get("snapshots") == sources,
             "manifest.json: fingerprint/metadata dei CSV diversi da quelli "
             "usati nella generazione. Verificare che il dataset non sia cambiato.")
-    require(manifest.get("model") == MODEL_NAME,
-            f"manifest.json: modello inatteso ({manifest.get('model')!r})")
+    require(isinstance(manifest.get("model"), str) and bool(manifest["model"]),
+            "manifest.json: missing model identifier")
     require(manifest.get("embedding_dim") == EMBEDDING_DIM,
             "manifest.json: dimensione embedding diversa da 768")
     require(manifest.get("pooling") == POOLING,
             "manifest.json: metodo di aggregazione token inatteso")
-    require(manifest.get("max_length") == 512,
-            "manifest.json: max_length diverso dal valore previsto (512)")
+    require(isinstance(manifest.get("max_length"), int) and 1 <= manifest["max_length"] <= 512,
+            "manifest.json: invalid max_length")
     require(manifest.get("post_embeddings") == "post_embeddings.pkl",
             "manifest.json: post_embeddings non corrisponde al file atteso")
     require(isinstance(manifest.get("user_features"), list),
@@ -131,6 +130,15 @@ def verify_manifest(manifest: dict, sources: list[dict], output_dir: Path,
     for field in ("model", "embedding_dim", "pooling", "max_length", "script_version"):
         require(cp_meta.get(field) == manifest.get(field),
                 f"Metadati incompatibili tra manifest e checkpoint: {field}")
+    if manifest.get("script_version", 0) >= 3:
+        from bert_encoding_temporal import validate_encoder_identity
+        for field in ("batch_size", "encoder", "encoder_source_sha256", "checkpoint_every"):
+            require(field in manifest and cp_meta.get(field) == manifest[field],
+                    f"Encoder metadata mismatch: {field}")
+        validate_encoder_identity(manifest["encoder"])
+        for field in ("model", "max_length", "pooling", "embedding_dim"):
+            require(manifest["encoder"].get(field) == manifest[field],
+                    f"Encoder metadata mismatch: {field}")
     print(f"[OK] Manifest e fingerprint verificati ({through})")
 
 
@@ -185,15 +193,27 @@ def verify_user_averages(
         gc.collect()
 
 
-def spot_check_post_content(post_df, posts: dict, n: int, device: str) -> None:
-    from bert_encoding_temporal import encode_chunk, load_encoder
+def spot_check_post_content(post_df, posts: dict, n: int, device: str,
+                            manifest: dict, local_files_only: bool = False) -> None:
+    from bert_encoding_temporal import (encode_chunk, load_encoder, encoder_identity,
+                                        check_encoder_compatibility)
 
     indices = sorted(random.Random(123).sample(range(len(post_df)), k=min(n, len(post_df))))
     texts = post_df.iloc[indices]["content"].astype(str).tolist()
     ids = [int(x) for x in post_df.iloc[indices]["id"]]
-    tokenizer, model, selected_device = load_encoder(MODEL_NAME, device)
+    recorded = manifest.get("encoder")
+    model_name = manifest["model"]
+    revision = (recorded.get("resolved_revision") or recorded.get("revision")) if recorded else None
+    tokenizer, model, selected_device = load_encoder(
+        model_name, device, revision=revision, local_files_only=local_files_only)
+    actual = encoder_identity(tokenizer, model, selected_device, model_name,
+                              revision, manifest["max_length"])
+    if recorded:
+        check_encoder_compatibility(actual, recorded)
+    else:
+        print("[NOTE] Historical manifest has no encoder identity; this is a numerical spot-check only.")
     calculated = encode_chunk(texts, tokenizer, model, selected_device,
-                              batch_size=min(8, n), max_length=512)
+                              batch_size=min(8, n), max_length=manifest["max_length"])
     mismatches = []
     for pid, candidate in zip(ids, calculated):
         cached = vector_as_numpy(posts[pid], pid, "post_embeddings")
@@ -221,7 +241,7 @@ def main(args: argparse.Namespace) -> None:
 
     verify_user_averages(additions, posts, sources, out)
     if args.spot_check:
-        spot_check_post_content(post_df, posts, args.spot_check, args.device)
+        spot_check_post_content(post_df, posts, args.spot_check, args.device, manifest, args.local_files_only)
     print("\n[VERIFICA COMPLETATA] I dizionari corrispondono ai CSV e alle medie temporali.")
     if not args.spot_check:
         print("Nota: non e' stata ricontrollata l'inferenza DistilBERT sui testi. "
@@ -237,6 +257,7 @@ def cli_args() -> argparse.Namespace:
     parser.add_argument("--spot-check", type=int, default=0,
                         help="Numero di post da ricodificare con DistilBERT (opzionale)")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    parser.add_argument("--local-files-only", action="store_true", help="Use the local model cache only")
     args = parser.parse_args()
     if args.spot_check < 0:
         parser.error("--spot-check deve essere >= 0")
