@@ -1,0 +1,9 @@
+# Direct dependencies for the adapted PyTorch code. Torch is installed separately.
+# NumPy and torch match the recorded real experiment. Other ranges are provisional
+# until the actual host environment is inventoried and the Linux image is tested.
+numpy==2.5.5
+pandas>=2.2,<4
+networkx>=3.2,<4
+matplotlib>=3.10,<4
+transformers>=4.57,<5
+tqdm>=4.66,<5

@@ -3,7 +3,6 @@
 *.png
 *.pdf
 tmp/
-*.txt
 *swp*
 *.sw?
 gcn_back
@@ -99,8 +98,9 @@ celerybeat-schedule
 .env
 
 # virtualenv
-venv/
-ENV/
+/.venv/
+/project_cleanup_inventory.py
+/project_cleanup.py
 
 # Spyder project settings
 .spyderproject
