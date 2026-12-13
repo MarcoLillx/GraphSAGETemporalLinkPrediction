@@ -32,6 +32,8 @@ from pathlib import Path
 import numpy as np
 
 from bert_encoding_temporal import EMBEDDING_DIM, ROOT, SNAPSHOTS, collect_snapshots
+from prepare_graphsage_data import bundle_hashes
+from graphsage.utils import sha256
 
 
 class VerificationError(ValueError):
@@ -191,7 +193,16 @@ def verify(args: argparse.Namespace) -> None:
 
     sources, combined_posts, additions = collect_snapshots(args.dataset_root, args.through)
     del combined_posts
-    emb_manifest = read_json(args.embeddings_dir / "manifest.json")
+    manifest_path = args.embeddings_dir / "manifest.json"
+    emb_manifest = read_json(manifest_path)
+    has_provenance = "embedding_manifest_sha256" in bundle
+    if has_provenance:
+        require(bundle["embedding_manifest_sha256"] == sha256(manifest_path),
+                "Embedding manifest changed since conversion")
+        require(bundle.get("encoder") == emb_manifest.get("encoder"),
+                "Encoder metadata differs from the embedding manifest")
+    else:
+        print("[LEGACY] No recorded conversion hashes; performing structural checks only.")
     require(emb_manifest.get("snapshots", [])[:len(sources)] == sources,
             "Manifest degli embedding differente dai CSV originali")
     print("[OK] Fingerprint e manifest degli embedding coerenti con i CSV")
@@ -226,6 +237,13 @@ def verify(args: argparse.Namespace) -> None:
             dictionary_path=args.embeddings_dir / f"user_features_{slug(name)}.pkl")
 
         snap_meta = bundle["snapshots"][i]
+        if has_provenance:
+            require(snap_meta.get("input_sha256") == {
+                "edges": sha256(args.dataset_root / name / "social_network.edg"),
+                "features": sha256(args.embeddings_dir / f"user_features_{slug(name)}.pkl"),
+            }, f"{name}: conversion input hash mismatch")
+            require(snap_meta.get("output_sha256") == bundle_hashes(prefix.parent, "graph"),
+                    f"{name}: snapshot bundle hash mismatch")
         require(snap_meta.get("name") == name and snap_meta.get("nodes") == len(ids) and
                 snap_meta.get("edges") == len(current_edges) and
                 snap_meta.get("new_users") == len(new_ids),
@@ -238,6 +256,10 @@ def verify(args: argparse.Namespace) -> None:
                     f"{name}: gli archi storici non sono tutti presenti nello snapshot")
             folder = (args.output_dir / "transitions" /
                       f"{slug(earlier_name)}__to__{slug(name)}")
+            if has_provenance:
+                require(bundle["transitions"][i - 1].get("output_sha256") ==
+                        bundle_hashes(folder, "inference", transition=True),
+                        f"{name}: transition bundle hash mismatch")
             inf_prefix = folder / "inference"
             inf_map = check_map(Path(str(inf_prefix) + "-id_map.json"), ids, earlier_map)
             require(inf_map == current_map,

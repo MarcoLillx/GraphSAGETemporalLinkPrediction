@@ -44,6 +44,7 @@ import numpy as np
 
 from bert_encoding_temporal import EMBEDDING_DIM, ROOT, SNAPSHOTS, collect_snapshots
 from analyze_temporal_graphs import read_edges
+from graphsage.utils import sha256
 
 
 class ConversionError(ValueError):
@@ -117,7 +118,7 @@ def assert_available_output(out_dir: Path, force: bool) -> None:
         )
 
 
-def check_manifest(sources: list[dict], embeddings_dir: Path) -> None:
+def check_manifest(sources: list[dict], embeddings_dir: Path) -> dict:
     p = embeddings_dir / "manifest.json"
     if not p.is_file():
         raise ConversionError(f"Manifest degli embedding mancante: {p}")
@@ -130,6 +131,7 @@ def check_manifest(sources: list[dict], embeddings_dir: Path) -> None:
             "non convertire dati di versioni differenti."
         )
     print("[OK] Manifest e fingerprint dei CSV coincidono con gli embedding")
+    return obj
 
 
 def vector_matrix(path: Path, ordered_ids: list[str]) -> np.ndarray:
@@ -177,9 +179,21 @@ def write_bundle(folder: Path, prefix: str, ordered_ids: list[str],
     write_json(folder / f"{prefix}-class_map.json", {uid: 0 for uid in ordered_ids})
 
 
-def verify_report_if_available(path: Path) -> None:
-    if not path.exists():
+def bundle_hashes(folder: Path, prefix: str, *, transition: bool = False) -> dict[str, str]:
+    """Fingerprint exactly the files produced by this conversion step."""
+    names = [f"{prefix}-{suffix}" for suffix in
+             ("G.json", "id_map.json", "feats.npy", "class_map.json")]
+    if transition:
+        names.extend(("positive_edges.edg", "metadata.json"))
+    return {name: sha256(folder / name) for name in names}
+
+
+def verify_report_if_available(path: Path | None) -> None:
+    """An optional audit is supplementary, never a dependency on a past run."""
+    if path is None:
         return
+    if not path.is_file():
+        raise ConversionError(f"Requested audit report not found: {path}")
     with path.open("r", encoding="utf-8") as f:
         data = json.load(f)
     violations = data.get("violations")
@@ -192,7 +206,9 @@ def verify_report_if_available(path: Path) -> None:
 def execute(args: argparse.Namespace) -> None:
     sources, _all_posts, additions = collect_snapshots(args.dataset_root, args.through)
     del _all_posts
-    check_manifest(sources, args.embeddings_dir)
+    embedding_manifest_path = args.embeddings_dir / "manifest.json"
+    manifest_hash = sha256(embedding_manifest_path)
+    embedding_manifest = check_manifest(sources, args.embeddings_dir)
     verify_report_if_available(args.audit_report)
     assert_available_output(args.output_dir, args.overwrite or args.dry_run)
 
@@ -210,6 +226,8 @@ def execute(args: argparse.Namespace) -> None:
         "feature_scale": "raw_not_normalized",
         "class_map": "legacy_placeholder_all_zero_not_ground_truth",
         "time_semantics": "first_visible_in_snapshot_not_actual_follow_time",
+        "embedding_manifest_sha256": manifest_hash,
+        "encoder": embedding_manifest.get("encoder"),
         "snapshots": [],
         "transitions": [],
     }
@@ -226,11 +244,16 @@ def execute(args: argparse.Namespace) -> None:
                 f"{t}: utenti nel mapping ({len(users)}) diversi dal cumulativo "
                 f"({source['users']})"
             )
-        edges_info = read_edges(args.dataset_root / t / "social_network.edg", users)
+        edge_path = args.dataset_root / t / "social_network.edg"
+        feature_path = args.embeddings_dir / f"user_features_{slug(t)}.pkl"
+        source_hashes = {"edges": sha256(edge_path), "features": sha256(feature_path)}
+        edges_info = read_edges(edge_path, users)
         current_edges = edges_info["edges"]
         if prior_edges - current_edges:
             raise ConversionError(f"{t}: trovati {len(prior_edges-current_edges)} archi scomparsi")
-        X = vector_matrix(args.embeddings_dir / f"user_features_{slug(t)}.pkl", ordered_ids)
+        X = vector_matrix(feature_path, ordered_ids)
+        if source_hashes != {"edges": sha256(edge_path), "features": sha256(feature_path)}:
+            raise ConversionError(f"{t}: input changed during conversion")
         if len(current_edges) != edges_info["edges_unique"]:
             raise AssertionError("Conteggio archi incoerente")
 
@@ -243,6 +266,8 @@ def execute(args: argparse.Namespace) -> None:
             "duplicates": edges_info["duplicates"],
             "self_loop_rows": edges_info["self_loop_rows"],
             "graph_prefix": str((snapshot_folder / "graph").relative_to(args.output_dir)),
+            "input_sha256": source_hashes,
+            "output_sha256": bundle_hashes(snapshot_folder, "graph") if not args.dry_run else {},
         })
         print(f"[OK] GRAFO {t}: {len(ordered_ids):,} nodi, {len(current_edges):,} archi, "
               f"feats={X.shape}, nuovi={len(new_ids):,}")
@@ -288,7 +313,12 @@ def execute(args: argparse.Namespace) -> None:
             }
             if not args.dry_run:
                 write_json(transition_folder / "metadata.json", metadata)
-            summary["transitions"].append(metadata)
+            # Keep metadata.json unchanged; provenance belongs to the conversion manifest.
+            summary["transitions"].append({
+                **metadata,
+                "output_sha256": bundle_hashes(transition_folder, "inference", transition=True)
+                if not args.dry_run else {},
+            })
             print(f"    [OK] CONTESTO {prior_snapshot} -> {t}: "
                   f"{len(prior_edges):,} archi storici; "
                   f"{len(positive_edges):,} archi FUTURI riservati alla ground truth")
@@ -296,6 +326,8 @@ def execute(args: argparse.Namespace) -> None:
         prior_edges = current_edges
         prior_snapshot = t
 
+    if sha256(embedding_manifest_path) != manifest_hash:
+        raise ConversionError("Embedding manifest changed during conversion")
     if not args.dry_run:
         write_json(args.output_dir / "conversion_manifest.json", summary)
         print(f"\n[SALVATO] {args.output_dir / 'conversion_manifest.json'}")
@@ -312,7 +344,7 @@ def get_args() -> argparse.Namespace:
     p.add_argument("--dataset-root", type=Path, default=ROOT / "dataset")
     p.add_argument("--embeddings-dir", type=Path, default=ROOT / "embeddings")
     p.add_argument("--audit-report", type=Path,
-                   default=ROOT / "reports" / "graph_audit" / "details.json")
+                   default=None, help="Optional audit report from the current dataset")
     p.add_argument("--output-dir", type=Path,
                    default=ROOT / "processed" / "graphsage_temporal")
     p.add_argument("--through", choices=SNAPSHOTS, default=SNAPSHOTS[-1])

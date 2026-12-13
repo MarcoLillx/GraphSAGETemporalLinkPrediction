@@ -10,9 +10,10 @@ from __future__ import annotations
 import argparse
 import json
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 import platform
+import math
 
 import numpy as np
 import torch
@@ -49,6 +50,37 @@ CODE = ('snapshot_batch.py','supervised_train.py','models.py','aggregators.py',
         'prediction.py','minibatch.py','metrics.py','utils.py')
 
 
+@dataclass(frozen=True)
+class TrainingConfig:
+    """Fixed training budget selected before reading the arrival snapshot."""
+
+    seed: int = SEED
+    epochs: int = EPOCHS
+    mask_fraction: float = MASK_FRACTION
+    lr: float = 0.001
+    weight_decay: float = 0.0001
+    clip_grad: float = 1.0
+    training_chunk: int = TRAIN_CHUNK
+
+    def __post_init__(self):
+        if not 0 <= self.seed <= 2**32 - 1 - 3000 - self.epochs:
+            raise ValueError('Seed outside supported range')
+        if self.epochs < 1 or self.training_chunk < 1:
+            raise ValueError('Epochs and training chunk must be positive')
+        if not 0 < self.mask_fraction < 1:
+            raise ValueError('Mask fraction must be strictly between zero and one')
+        if not math.isfinite(self.lr) or self.lr <= 0:
+            raise ValueError('Learning rate must be finite and positive')
+        if not math.isfinite(self.weight_decay) or self.weight_decay < 0:
+            raise ValueError('Weight decay must be finite and nonnegative')
+        if not math.isfinite(self.clip_grad) or self.clip_grad <= 0:
+            raise ValueError('Gradient clipping must be finite and positive')
+
+    @classmethod
+    def from_checkpoint(cls, checkpoint: dict):
+        return cls(**{field.name: checkpoint[field.name] for field in fields(cls)})
+
+
 def snapshot_folder(root: Path, stage: int) -> Path:
     return root / 'snapshots' / SNAPSHOTS[stage-1]
 
@@ -73,7 +105,8 @@ def edge_set(bundle: GraphBundle) -> set[tuple[int,int]]:
     return set(map(tuple,bundle.edge_index.t().tolist()))
 
 
-def masked_training_data(bundle: GraphBundle, seed: int) -> TransitionPairs:
+def masked_training_data(bundle: GraphBundle, seed: int,
+                         mask_fraction: float = MASK_FRACTION) -> TransitionPairs:
     """Hide every edge incident to a uniformly chosen pseudo-new node.
 
     Node membership is sampled without using degrees or later snapshots.
@@ -84,7 +117,9 @@ def masked_training_data(bundle: GraphBundle, seed: int) -> TransitionPairs:
     n = bundle.num_nodes
     if n < 3 or bundle.num_edges == 0:
         raise ValueError('Snapshot too small or empty for node masking')
-    count = min(n-1,max(1,int(round(MASK_FRACTION*n))))
+    if not 0 < mask_fraction < 1:
+        raise ValueError("Mask fraction must be strictly between zero and one")
+    count = min(n-1,max(1,int(round(mask_fraction*n))))
     mask = torch.zeros(n,dtype=torch.bool)
     indices = np.random.default_rng(seed).choice(n,count,replace=False)
     mask[torch.from_numpy(indices)] = True
@@ -105,60 +140,65 @@ def masked_training_data(bundle: GraphBundle, seed: int) -> TransitionPairs:
                            {'protocol':PROTOCOL,'mask_seed':seed,'pseudo_new_nodes':count})
 
 
-def train_snapshot(bundle: GraphBundle, device, *, smoke=False):
+def train_snapshot(bundle: GraphBundle, device, *, smoke=False,
+                   config: TrainingConfig = TrainingConfig()):
     # Fit once on T_i only, including the pseudo-new nodes (all belong to training).
-    fix_seeds(SEED)
-    first = masked_training_data(bundle,SEED+1000)
+    fix_seeds(config.seed)
+    first = masked_training_data(bundle, config.seed + 1000, config.mask_fraction)
     scaler = FeatureScaler.fit([first])
     if scaler.examples != bundle.num_nodes:
         raise AssertionError('Scaler must count current snapshot rows only')
     model = DirectedGraphSAGELinkPredictor(**CONFIG).to(device)
     initial = _model_fingerprint(model)
-    optimizer = torch.optim.AdamW(model.parameters(),lr=0.001,weight_decay=0.0001)
+    optimizer = torch.optim.AdamW(model.parameters(),lr=config.lr, weight_decay=config.weight_decay)
     history=[]
-    for epoch in range(1,(1 if smoke else EPOCHS)+1):
-        mask_seed = SEED+999+epoch
-        data = first if epoch==1 else masked_training_data(bundle,mask_seed)
+    epochs = 1 if smoke else config.epochs
+    for epoch in range(1, epochs + 1):
+        mask_seed = config.seed + 999 + epoch
+        data = first if epoch == 1 else masked_training_data(bundle, mask_seed, config.mask_fraction)
         context = prepare_context(data,scaler,device,'inout',model_type='graphsage')
-        examples = sample_directed_negatives(data,seed=SEED+2000+epoch,
+        examples = sample_directed_negatives(data,seed=config.seed+2000+epoch,
                      max_positives=128 if smoke else None)
-        loss = train_one_context(model,optimizer,context,examples,batch_size=TRAIN_CHUNK,
-                                 seed=SEED+3000+epoch,clip_grad=1.0)
+        loss = train_one_context(model,optimizer,context,examples,batch_size=config.training_chunk,
+                                 seed=config.seed+3000+epoch,clip_grad=config.clip_grad)
         history.append(dict(epoch=epoch,mask_seed=mask_seed,pseudo_new_nodes=int(data.new_mask.sum()),
                     context_edges=len(data.historical_edges),masked_positive_edges=len(data.positive_set),
                     sampled_positives=examples.positive_count,sampled_negatives=examples.negative_count,
                     training_loss=loss))
-        print(f'[TRAIN {epoch:02d}/{1 if smoke else EPOCHS}] masked={len(data.positive_set):,}; '
+        print(f'[TRAIN {epoch:02d}/{epochs}] masked={len(data.positive_set):,}; '
               f'context={len(data.historical_edges):,}; loss={loss:.6f}',flush=True)
         del context,examples,data
     return model,scaler,initial,history
 
 
-def train_stage(root: Path, output: Path, stage: int, device, *, smoke=False):
+def train_stage(root: Path, output: Path, stage: int, device, *, smoke=False,
+                config: TrainingConfig = TrainingConfig()):
     folder = snapshot_folder(root,stage)
     out = stage_folder(output,stage)/'training'
     if not smoke and out.exists():
         raise FileExistsError(f'Training output already exists: {out}; choose a NEW output root, never overwrite')
     hashes = input_hashes(folder,'graph')
+    source_hashes = code_hashes()
     bundle = load_bundle(folder,prefix='graph')
     if bool(bundle.new_node_mask.any()):
         raise ValueError('Expected a cumulative training graph, not an inference bundle')
     print(f'[TRAIN ONLY] T{stage} {SNAPSHOTS[stage-1]}: {bundle.num_nodes:,} nodes, '
           f'{bundle.num_edges:,} edges. No arrival snapshot or transition read.',flush=True)
-    model,scaler,initial,history = train_snapshot(bundle,device,smoke=smoke)
+    model,scaler,initial,history = train_snapshot(bundle,device,smoke=smoke,config=config)
     if smoke:
         print('[SMOKE OK] No output saved; no next snapshot read.')
         return
     if input_hashes(folder,'graph') != hashes:
         raise RuntimeError('Training input changed during training')
+    if code_hashes() != source_hashes:
+        raise RuntimeError('Source code changed during training')
     manifest=dict(protocol=PROTOCOL,stage=stage,training_snapshot=SNAPSHOTS[stage-1],
         evaluation_transition=ALL_TRANSITIONS[stage-1],model_type='graphsage',model_config=CONFIG,
-        seed=SEED,epochs=EPOCHS,mask_fraction=MASK_FRACTION,optimizer='AdamW',lr=0.001,
-        weight_decay=0.0001,clip_grad=1.0,training_chunk=TRAIN_CHUNK,negative_ratio=1,
+        **asdict(config), optimizer='AdamW', negative_ratio=1,
         optimizer_updates=len(history),training_nodes=bundle.num_nodes,training_edges=bundle.num_edges,
         normalizer_rows=scaler.examples,initial_weights_sha256=initial,
         final_weights_sha256=_model_fingerprint(model),training_input_sha256=hashes,
-        code_sha256=code_hashes(),next_snapshot_read=False,selection='fixed training budget; no next-snapshot feedback',
+        code_sha256=source_hashes,next_snapshot_read=False,selection='fixed training budget; no next-snapshot feedback',
         prior_T6_evaluation_known=True,environment=dict(python=platform.python_version(),
         torch=str(torch.__version__),numpy=np.__version__,device=str(device)))
     out.mkdir(parents=True,exist_ok=False)
@@ -256,7 +296,9 @@ def evaluate_ranking(model, context, device, *, budget=TOP_LINKS, progress=True)
 
 
 def evaluate_stage(root: Path, output: Path, stage: int, device, *, network_properties=False,
-                   confirm_prior_test_exposed=False):
+                   confirm_prior_test_exposed=False, budget=TOP_LINKS):
+    if budget < 1:
+        raise ValueError('Global ranking budget must be positive')
     if stage==5 and not confirm_prior_test_exposed:
         raise ValueError('T6 was evaluated in the previous protocol. Explicitly acknowledge with --confirm-prior-test-exposed')
     base=stage_folder(output,stage)
@@ -267,10 +309,19 @@ def evaluate_stage(root: Path, output: Path, stage: int, device, *, network_prop
     if manifest.get('checkpoint_sha256')!=sha256(checkpoint): raise ValueError('Checkpoint hash mismatch')
     ck=torch.load(checkpoint,map_location='cpu',weights_only=True)
     expected=dict(protocol=PROTOCOL,stage=stage,training_snapshot=SNAPSHOTS[stage-1],
-        evaluation_transition=ALL_TRANSITIONS[stage-1],model_config=CONFIG,epochs=EPOCHS,seed=SEED,
+        evaluation_transition=ALL_TRANSITIONS[stage-1],model_config=CONFIG,
         next_snapshot_read=False,code_sha256=code_hashes())
     if any(ck.get(k)!=v or manifest.get(k)!=v for k,v in expected.items()):
         raise ValueError('Wrong protocol, snapshot, configuration or code revision')
+    config = TrainingConfig.from_checkpoint(ck)
+    if any(manifest.get(key) != value for key, value in asdict(config).items()):
+        raise ValueError('Training configuration differs from checkpoint')
+    for key in ('training_input_sha256', 'final_weights_sha256', 'normalizer_rows',
+                'training_nodes', 'training_edges', 'optimizer_updates'):
+        if manifest.get(key) != ck.get(key):
+            raise ValueError(f'Training manifest differs from checkpoint: {key}')
+    if ck['optimizer_updates'] != config.epochs:
+        raise ValueError('Incomplete training budget')
     folder=snapshot_folder(root,stage)
     if ck['training_input_sha256']!=input_hashes(folder,'graph'):
         raise ValueError('Training data changed since checkpoint')
@@ -295,8 +346,8 @@ def evaluate_stage(root: Path, output: Path, stage: int, device, *, network_prop
     print(f'[EVALUATE] T{stage} -> T{stage+1}; frozen snapshot-only model; '
           f'{data.bundle.num_nodes:,} sources; {len(data.positive_set):,} observed links',flush=True)
     context=prepare_context(data,scaler,device,'inout',model_type='graphsage')
-    metrics,rows,predicted,category_rows=evaluate_ranking(model,context,device)
-    sample=sample_directed_negatives(data,seed=SEED,max_positives=EVAL_POSITIVES)
+    metrics,rows,predicted,category_rows=evaluate_ranking(model,context,device,budget=budget)
+    sample=sample_directed_negatives(data,seed=config.seed,max_positives=EVAL_POSITIVES)
     probs=predict_probabilities(model,context,sample,batch_size=EVAL_CHUNK)
     d=binary_evaluation(sample.labels.numpy(),probs,threshold=0.5).as_dict()
     d.pop('threshold_from_validation',None)
@@ -307,13 +358,14 @@ def evaluate_stage(root: Path, output: Path, stage: int, device, *, network_prop
         for name,es in [('historical',data.historical_edges),('observed',data.historical_edges|data.positive_set),
                         ('predicted',data.historical_edges|edges)]:
             print(f'[TOPOLOGY] {name}',flush=True)
-            topology.append(dict(graph=name,**directed_network_properties(data.bundle.num_nodes,es,path_sources=PATH_SOURCES,seed=SEED)))
+            topology.append(dict(graph=name,**directed_network_properties(data.bundle.num_nodes,es,path_sources=PATH_SOURCES,seed=config.seed)))
     if evaluation_hashes!={**input_hashes(trans,'inference'),**{f:sha256(trans/f) for f in ('metadata.json','positive_edges.edg')}} or arrival_hashes!=input_hashes(snapshot_folder(root,stage+1),'graph'):
         raise RuntimeError('Evaluation inputs changed during evaluation')
     report=dict(protocol=PROTOCOL,stage=stage,transition=ALL_TRANSITIONS[stage-1],
         checkpoint_sha256=sha256(checkpoint),training_input_sha256=ck['training_input_sha256'],
         evaluation_input_sha256=evaluation_hashes,
         arrival_input_sha256=arrival_hashes,code_sha256=code_hashes(),
+        training_config=asdict(config),global_top_k_requested=budget,
         ranking=metrics,sampled_binary=d,category_metrics=category_rows,network_properties=topology,
         prior_T6_evaluation_known=True,independent_final_holdout_claim=False,
         evaluation_policy='All eligible ordered pairs, at least one arrival node; raw logits; fixed global budget; fixed threshold only for sampled diagnostics',
@@ -368,6 +420,21 @@ def self_test():
     assert sum(r['global_selected'] for r in cats)==17
     assert 0<=m['full_map']<=1
     print('[OK] Training gradients, full ranking, exact global Top-K, category coverage; no real data read')
+    # Exercise non-default settings without changing the historical defaults.
+    custom = TrainingConfig(seed=13, epochs=2, mask_fraction=0.25, training_chunk=64)
+    assert TrainingConfig.from_checkpoint(asdict(custom)) == custom
+    for overrides in ({'epochs': 0}, {'mask_fraction': 1.0}, {'lr': float('nan')}):
+        try:
+            TrainingConfig(**overrides)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f'Invalid training configuration accepted: {overrides}')
+    _, _, _, custom_history = train_snapshot(b, torch.device('cpu'), config=custom)
+    assert len(custom_history) == custom.epochs
+    assert [row['mask_seed'] for row in custom_history] == [1013, 1014]
+    assert all(row['pseudo_new_nodes'] == 6 for row in custom_history)
+    print('[OK] Configurable training, validated parameters and checkpoint configuration round-trip')
 
 
 def main():
@@ -381,20 +448,42 @@ def main():
     p.add_argument('--output-dir',type=Path,default=PROJECT_ROOT/'reports'/'snapshot_batch_alignment')
     p.add_argument('--network-properties',action='store_true')
     p.add_argument('--confirm-prior-test-exposed',action='store_true')
+    p.add_argument('--seed', type=int, default=None)
+    p.add_argument('--epochs', type=int, default=None)
+    p.add_argument('--mask-fraction', type=float, default=None)
+    p.add_argument('--lr', type=float, default=None)
+    p.add_argument('--weight-decay', type=float, default=None)
+    p.add_argument('--clip-grad', type=float, default=None)
+    p.add_argument('--training-chunk', type=int, default=None)
+    p.add_argument('--top-links', type=int, default=None, help='Global evaluation budget (default: 100000)')
     args=p.parse_args()
+    overrides = {field.name: getattr(args, field.name) for field in fields(TrainingConfig)
+                 if getattr(args, field.name) is not None}
+    if overrides and (args.evaluate or args.self_test):
+        p.error('Training parameters are set during training, not evaluation or self-test')
+    if args.top_links is not None and not (args.evaluate or args.dry_run):
+        p.error('--top-links requires --evaluate or --dry-run')
+    try:
+        config = TrainingConfig(**overrides)
+        budget = TOP_LINKS if args.top_links is None else args.top_links
+        if budget < 1:
+            raise ValueError('Global ranking budget must be positive')
+    except ValueError as exc:
+        p.error(str(exc))
     if args.self_test: self_test(); return
     if args.dry_run:
         for i in range(1,6): print(f'[PLAN] Iteration {i}: Train(T{i}: {SNAPSHOTS[i-1]}) -> Evaluate(T{i+1}: {SNAPSHOTS[i]}); merge observed data only')
-        print(f'[FROZEN CONFIG] seed={SEED}; epochs={EPOCHS}; mask fraction={MASK_FRACTION}; GraphSAGE; global Top-{TOP_LINKS:,}; T6 previously evaluated. No dataset read.')
+        print('[TRAINING PARAMETERS]', json.dumps(asdict(config), sort_keys=True))
+        print(f'[FROZEN CONFIG] seed={config.seed}; epochs={config.epochs}; mask fraction={config.mask_fraction}; GraphSAGE; global Top-{budget:,}; T6 previously evaluated. No dataset read.')
         return
     if args.network_properties and not args.evaluate: p.error('--network-properties requires --evaluate')
     if args.smoke_test and args.stage!=1: p.error('Smoke test restricted to T1')
     device=resolve_device(args.device)
     if args.evaluate:
         evaluate_stage(args.data_root,args.output_dir,args.stage,device,network_properties=args.network_properties,
-                       confirm_prior_test_exposed=args.confirm_prior_test_exposed)
+                       confirm_prior_test_exposed=args.confirm_prior_test_exposed,budget=budget)
     else:
-        train_stage(args.data_root,args.output_dir,args.stage,device,smoke=args.smoke_test)
+        train_stage(args.data_root,args.output_dir,args.stage,device,smoke=args.smoke_test,config=config)
 
 
 if __name__=='__main__':
