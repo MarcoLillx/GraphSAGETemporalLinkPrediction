@@ -27,9 +27,6 @@ TRAINING_PROTOCOL = "snapshot_only_batch_node_masking_v1"
 SNAPSHOT = "Jul_25"
 # Historical reference still imported by the downstream generation modules.
 NODES, EDGES = 27002, 820909
-EXPECTED_REAL_HASHES = {'graph-G.json': 'd6a7fef0550f71493518bcc9e8e7d28546b45c7e748a38f45092ef70b6ef2ee7',
- 'graph-feats.npy': 'a18c25bfd8ddc02b38f58e5e6cf098a471c36115c0470de2ff937a8f9a03cd02',
- 'graph-id_map.json': '1125838563f99cff829fa7a1e9ff35ad1d47b7490caea018563273a3a8ee3037'}
 DEFAULT_DATA = PROJECT_ROOT / "processed" / "graphsage_temporal"
 DEFAULT_OUTPUT = PROJECT_ROOT / "reports" / "synthetic_transfer" / "real_T6" / "training"
 DEFAULT_FEATURES = PROJECT_ROOT / "embeddings" / "synthetic_snapshots"

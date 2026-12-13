@@ -1,6 +1,6 @@
-"""Frozen GraphSAGE generation under the fixed Step 21.3 dual-scenario plan.
+"""Frozen GraphSAGE generation with a density-matched dual-scenario plan.
 
-The fixed selection plan is reconstructed in memory; no documentation files are required.
+The selection plan is derived from verified inputs before scoring.
 
 One independently saved stage per invocation. No training or ground-truth metrics.
 The real graph is retained unchanged in both scenarios; only B adds mixed links.
@@ -89,7 +89,6 @@ def select_category(model,z,span,k,*,chunk=CHUNK,window=WINDOW,progress=False):
     count = candidate_count(span)
     require(0<=k<=count, 'Invalid category budget')
     if k==0:
-        require(count==0, 'Nonempty eligible category with zero budget')
         return np.empty((0,2),np.int64),np.empty(0,np.float32)
     held_scores,held_keys = np.empty(0,np.float32),np.empty(0,np.int64)
     for start in range(0,count,window):
@@ -153,22 +152,28 @@ def plan_budgets(plan,stage):
     return [plan['snapshots'][stage-1]['category_budgets'][c] for c in CATS]
 
 
-def build_plan():
-    """Reconstruct the original fixed plan from the real reference and category spans.
+def build_plan(real=None, edges=None, group=None, stages=None, shared_artifacts=None):
+    """Compute category budgets from a verified directed graph and admission plan.
 
-    The JSON fingerprint is preserved byte for byte without a runtime file in docs/.
-    Artifact hashes remain pinned to the original experiment, not to whatever files
-    happen to be present at runtime.
+    The no-argument form is retained temporarily for historical control audits.
+    Normal generation always supplies the current verified inputs.
     """
-    real, edges, group, stages = st.NODES, st.EDGES, 3300, 3
+    historical = all(v is None for v in (real, edges, group, stages, shared_artifacts))
+    if historical:
+        real, edges, group, stages = st.NODES, st.EDGES, 3300, 3
+        shared_artifacts = {'checkpoint_sha256': '373120ee23aeec205cff820c7c4c68fe8147387ccd070a98a7b3fb5743da8ca7',
+         'training_manifest_sha256': '8d8582e0dd5209dbdd52faca6c48a1938e1ea0e7683d942293768465a70849ad',
+         'feature_manifest_sha256': '5439382ce66bf61dcd5bc5b6ecd6cf066c51281bfc54651dca3ecb8456d6249a',
+         'admission_plan_sha256': '24976dc8d93e4ff144d77c8cf679f95edd6bcc5ca454eaf05c6af3313782c183',
+         'assignment_sha256': '9ccfb079d858d7fb04533628daaf324bf2544cc3ccf14bfcb25bea30b9c3261b'}
+    require(all(isinstance(v, int) for v in (real, edges, group, stages)),
+            'Missing or invalid plan dimensions')
+    require(real >= 2 and group > 0 and stages == 3, 'Invalid graph or admission dimensions')
     den = real * (real - 1)
-    shared_artifacts = {'checkpoint_sha256': '373120ee23aeec205cff820c7c4c68fe8147387ccd070a98a7b3fb5743da8ca7',
-     'training_manifest_sha256': '8d8582e0dd5209dbdd52faca6c48a1938e1ea0e7683d942293768465a70849ad',
-     'feature_manifest_sha256': '5439382ce66bf61dcd5bc5b6ecd6cf066c51281bfc54651dca3ecb8456d6249a',
-     'admission_plan_sha256': '24976dc8d93e4ff144d77c8cf679f95edd6bcc5ca454eaf05c6af3313782c183',
-     'assignment_sha256': '9ccfb079d858d7fb04533628daaf324bf2544cc3ccf14bfcb25bea30b9c3261b'}
-    configuration = {'new_users_per_snapshot': 3300,
-     'number_of_snapshots': 3,
+    require(0 <= edges <= den, 'Invalid directed graph density')
+    require(isinstance(shared_artifacts, dict), 'Missing input fingerprints')
+    configuration = {'new_users_per_snapshot': group,
+     'number_of_snapshots': stages,
      'weights': 'frozen',
      'feature_normalizer': 'frozen_real_T6',
      'real_features': 'fixed_T6',
@@ -230,8 +235,8 @@ def build_plan():
          'Pretrained text encoder identity between the original real and synthetic encoding is not fully '
          'established.'],
     )
-    require(plan_fingerprint(plan) == PLAN_SHA,
-            'Reconstructed selection plan differs from the original Step 21.3 plan')
+    if historical:
+        require(plan_fingerprint(plan) == PLAN_SHA, 'Historical plan fingerprint mismatch')
     return plan
 
 
@@ -240,26 +245,46 @@ def plan_fingerprint(plan):
     return hashlib.sha256(payload).hexdigest()
 
 
+def shared_input_hashes(args):
+    paths = {
+        'checkpoint_sha256': args.training_dir / st.CHECKPOINT,
+        'training_manifest_sha256': args.training_dir / 'training_manifest.json',
+        'feature_manifest_sha256': args.feature_dir / 'manifest.json',
+        'admission_plan_sha256': args.feature_dir / 'admission_plan.json',
+        'assignment_sha256': args.feature_dir / 'user_assignment.csv',
+    }
+    return {name: sha256(path) for name, path in paths.items()}
+
+
+def generation_code_hashes():
+    return {**st.verify_code(), Path(__file__).name: sha256(Path(__file__))}
+
+
 def load_inputs(args):
-    p=build_plan()
-    art=p['shared_artifacts']
-    for path,key in ((args.training_dir/st.CHECKPOINT,'checkpoint_sha256'),(args.training_dir/'training_manifest.json','training_manifest_sha256'),(args.feature_dir/'manifest.json','feature_manifest_sha256'),(args.feature_dir/'admission_plan.json','admission_plan_sha256'),(args.feature_dir/'user_assignment.csv','assignment_sha256')):
-        require(sha256(path)==art[key],f'Plan input hash mismatch: {path.name}')
-    real_folder=args.data_root/'snapshots'/st.SNAPSHOT
-    real_hashes=sb.input_hashes(real_folder,'graph')
-    require(real_hashes==st.EXPECTED_REAL_HASHES,'T6 graph hash mismatch')
-    code=st.verify_code()
-    st.verify_saved(args.training_dir,dict(**st.config(),training_nodes=st.NODES,training_edges=st.EDGES,training_input_sha256=real_hashes,code_sha256=code),sb.EPOCHS)
-    st.verify_features(args.feature_dir,args.synthetic_data_dir)
-    real=load_bundle(real_folder,prefix='graph')
-    require((real.num_nodes,real.num_edges)==(st.NODES,st.EDGES) and not real.new_node_mask.any().item(),'Invalid real graph')
-    ck=torch.load(args.training_dir/st.CHECKPOINT,map_location='cpu',weights_only=True)
-    model=DirectedGraphSAGELinkPredictor(**sb.CONFIG)
-    model.load_state_dict(ck['model_state_dict'],strict=True)
+    art = shared_input_hashes(args)
+    code = generation_code_hashes()
+    real, real_hashes = st.load_real_snapshot(args.data_root)
+    training = st.verify_saved(args.training_dir, dict(training_nodes=real.num_nodes,
+        training_edges=real.num_edges, training_input_sha256=real_hashes))
+    features = st.verify_features(args.feature_dir, args.synthetic_data_dir)
+    group = features['snapshots'][0]['new_users']
+    stages = len(features['snapshots'])
+    require(all(item['new_users'] == group and item['cumulative_users'] == group * i
+                for i, item in enumerate(features['snapshots'], 1)), 'Unequal admission groups')
+    p = build_plan(real.num_nodes, real.num_edges, group, stages, art)
+    ck = torch.load(args.training_dir / st.CHECKPOINT, map_location='cpu', weights_only=True)
+    model = DirectedGraphSAGELinkPredictor(**training['model_config'])
+    model.load_state_dict(ck['model_state_dict'], strict=True)
     model.requires_grad_(False).eval()
-    scaler=FeatureScaler(ck['normalizer_mean'],ck['normalizer_std'],ck['normalizer_rows'])
-    provenance=dict(plan_sha256=PLAN_SHA,shared_artifacts=art,real_input_sha256=real_hashes,code_sha256={**code,Path(__file__).name:sha256(Path(__file__))},weights_sha256=_model_fingerprint(model))
-    return p,real,model,scaler,provenance
+    scaler = FeatureScaler(ck['normalizer_mean'], ck['normalizer_std'], ck['normalizer_rows'])
+    require(_model_fingerprint(model) == training['final_weights_sha256'], 'Checkpoint changed while loading')
+    require(shared_input_hashes(args) == art and generation_code_hashes() == code and
+            sb.input_hashes(args.data_root / 'snapshots' / st.SNAPSHOT, 'graph') == real_hashes,
+            'Inputs or code changed while loading')
+    provenance = dict(plan_sha256=plan_fingerprint(p), selection_plan=p, shared_artifacts=art,
+                      real_input_sha256=real_hashes, code_sha256=code,
+                      weights_sha256=_model_fingerprint(model))
+    return p, real, model, scaler, provenance
 
 
 def stage_dir(root,scenario,stage):
@@ -272,6 +297,8 @@ def runtime_environment():
 
 
 def read_stage(root,scenario,stage,provenance,plan,ids,device,previous):
+    real = plan['real_reference']['nodes']
+    group = plan['configuration']['new_users_per_snapshot']
     folder=stage_dir(root,scenario,stage)
     m=st.read_json(folder/'manifest.json')
     require(m['protocol']==PROTOCOL and m['scenario']==scenario and m['stage']==stage and m['provenance']==provenance and m['device']==device and m['previous_manifest_sha256']==previous,'Previous stage metadata mismatch')
@@ -280,9 +307,9 @@ def read_stage(root,scenario,stage,provenance,plan,ids,device,previous):
     require(sha256(path)==m['selected_edges_sha256'],'Previous selection hash mismatch')
     with np.load(path,allow_pickle=False) as d:
         require(set(d.files)=={'node_ids','pairs','logits','category_index'},'Invalid selection archive schema')
-        require(np.array_equal(d['node_ids'],np.asarray(ids[:st.NODES+3300*stage])),'Previous stage ID mismatch')
+        require(np.array_equal(d['node_ids'],np.asarray(ids[:real+group*stage])),'Previous stage ID mismatch')
         p,s,c=d['pairs'],d['logits'],d['category_index']
-    validate_selection(p,s,c,scenario,stage,st.NODES,3300,plan_budgets(plan,stage))
+    validate_selection(p,s,c,scenario,stage,real,group,plan_budgets(plan,stage))
     return p,c,sha256(folder/'manifest.json')
 
 
@@ -306,8 +333,13 @@ def publish(out,ids,pairs,logits,categories,manifest):
 
 
 def load_syn(args,stage):
-    with np.load(args.feature_dir/f'synthetic_features_S{stage}.npz',allow_pickle=False) as d:
-        return d['node_ids'].tolist(),torch.from_numpy(d['features'].copy())
+    path = args.feature_dir / f'synthetic_features_S{stage}.npz'
+    expected = st.read_json(args.feature_dir / 'manifest.json')['snapshots'][stage-1]['sha256']
+    require(sha256(path) == expected, 'Feature archive hash mismatch')
+    with np.load(path, allow_pickle=False) as d:
+        ids, features = d['node_ids'].tolist(), torch.from_numpy(d['features'].copy())
+    require(sha256(path) == expected, 'Feature archive changed while loading')
+    return ids, features
 
 
 @torch.inference_mode()
@@ -315,6 +347,8 @@ def run(args,smoke=False):
     if not smoke and stage_dir(args.output_dir,args.scenario,args.stage).exists():
         raise FileExistsError('Generation stage already exists; preserve it')
     plan,real,model,scaler,provenance=load_inputs(args)
+    real_count = real.num_nodes
+    group = plan['configuration']['new_users_per_snapshot']
     device=resolve_device(args.device); model=model.to(device).eval()
     dev=str(next(model.parameters()).device)
     stage=1 if smoke else args.stage
@@ -332,13 +366,13 @@ def run(args,smoke=False):
             p,_,previous=read_stage(args.output_dir,args.scenario,j,provenance,plan,ids,dev,previous)
             prior.append(p)
     context=np.concatenate([real_edges,*prior],axis=0)
-    new_start=st.NODES+3300*(stage-1)
+    new_start=real_count+group*(stage-1)
     require(np.all(context<new_start),'New synthetic users must be isolated during scoring')
     require(len(np.unique(edge_keys(context,len(ids))))==len(context),'Duplicate context edges')
     print(f'[CONTEXT] S{stage}: {len(ids):,} users; {len(context):,} retained edges; new users isolated',flush=True)
     z=encode(model,scaler,real.x,syn_x,context,device)
     if smoke:
-        for i,span in enumerate(spans(st.NODES,3300,1)):
+        for i,span in enumerate(spans(real_count,group,1)):
             count=candidate_count(span)
             if count:
                 sample=decode_ordinals(span,np.arange(min(128,count),dtype=np.int64))
@@ -349,7 +383,7 @@ def run(args,smoke=False):
         return
     budgets=plan_budgets(plan,stage)
     lists=[]; values=[]; cat_ids=[]; summaries=[]
-    for i,span in enumerate(spans(st.NODES,3300,stage)):
+    for i,span in enumerate(spans(real_count,group,stage)):
         allowed=args.scenario=='B' or i<3
         count=candidate_count(span) if allowed else 0
         k=budgets[i] if allowed else 0
@@ -358,13 +392,13 @@ def run(args,smoke=False):
         lists.append(p); values.append(s); cat_ids.append(np.full(len(p),i,np.int8))
         summaries.append(dict(category=CATS[i],candidates=count,selected=len(p),min_logit=float(s[-1]) if len(s) else None,max_logit=float(s[0]) if len(s) else None,distinct_sources=len(np.unique(p[:,0])),distinct_targets=len(np.unique(p[:,1]))))
     pairs=np.concatenate(lists); logits=np.concatenate(values); cats=np.concatenate(cat_ids)
-    validate_selection(pairs,logits,cats,args.scenario,stage,st.NODES,3300,budgets)
+    validate_selection(pairs,logits,cats,args.scenario,stage,real_count,group,budgets)
     all_edges=np.concatenate((context,pairs))
     require(len(np.unique(edge_keys(all_edges,len(ids))))==len(all_edges),'Generated edge duplicates context')
     # The observed real adjacency stays byte-identical in the retained prefix.
-    require(np.array_equal(all_edges[:len(real_edges)],real_edges) and not np.any(np.all(pairs<st.NODES,axis=1)),'Real adjacency modified')
-    synth=all_edges[np.all(all_edges>=st.NODES,axis=1)]
-    mixed=all_edges[np.logical_xor(all_edges[:,0]<st.NODES,all_edges[:,1]<st.NODES)]
+    require(np.array_equal(all_edges[:len(real_edges)],real_edges) and not np.any(np.all(pairs<real_count,axis=1)),'Real adjacency modified')
+    synth=all_edges[np.all(all_edges>=real_count,axis=1)]
+    mixed=all_edges[np.logical_xor(all_edges[:,0]<real_count,all_edges[:,1]<real_count)]
     item=plan['snapshots'][stage-1]
     require(len(synth)==item['cumulative_synthetic_edges_each_scenario'] and len(mixed)==(item['cumulative_mixed_edges_B'] if args.scenario=='B' else 0),'Cumulative budget mismatch')
     s1_match=None
@@ -375,10 +409,14 @@ def run(args,smoke=False):
         print('[CONTROL OK] S1 synthetic edge sets agree between scenarios.',flush=True)
     require(_model_fingerprint(model)==provenance['weights_sha256'],'Frozen model changed')
     # Check shared file bytes again before publishing, including current features.
-    require(plan_fingerprint(plan)==PLAN_SHA and sha256(args.training_dir/st.CHECKPOINT)==provenance['shared_artifacts']['checkpoint_sha256'],'Shared input changed during scoring')
+    require(plan_fingerprint(plan) == provenance['plan_sha256']
+            and shared_input_hashes(args) == provenance['shared_artifacts']
+            and generation_code_hashes() == provenance['code_sha256']
+            and sb.input_hashes(args.data_root / 'snapshots' / st.SNAPSHOT, 'graph')
+            == provenance['real_input_sha256'], 'Shared input changed during scoring')
     fm=st.read_json(args.feature_dir/'manifest.json')
     require(sha256(args.feature_dir/'manifest.json')==provenance['shared_artifacts']['feature_manifest_sha256'] and sha256(args.feature_dir/f'synthetic_features_S{stage}.npz')==fm['snapshots'][stage-1]['sha256'],'Feature inputs changed during scoring')
-    manifest=dict(protocol=PROTOCOL,scenario=args.scenario,stage=stage,provenance=provenance,device=dev,environment=runtime_environment(),score_chunk=CHUNK,score_window=WINDOW,previous_manifest_sha256=previous,ground_truth_available=False,weights_frozen=True,real_edges=len(real_edges),real_users=st.NODES,synthetic_users=3300*stage,context_edges=len(context),new_edges=len(pairs),cumulative_synthetic_edges=len(synth),cumulative_mixed_edges=len(mixed),total_edges=len(all_edges),synthetic_users_with_synthetic_links=len(np.unique(synth)),s1_synthetic_edge_sets_match=s1_match,categories=summaries)
+    manifest=dict(protocol=PROTOCOL,scenario=args.scenario,stage=stage,provenance=provenance,device=dev,environment=runtime_environment(),score_chunk=CHUNK,score_window=WINDOW,previous_manifest_sha256=previous,ground_truth_available=False,weights_frozen=True,real_edges=len(real_edges),real_users=real_count,synthetic_users=group*stage,context_edges=len(context),new_edges=len(pairs),cumulative_synthetic_edges=len(synth),cumulative_mixed_edges=len(mixed),total_edges=len(all_edges),synthetic_users_with_synthetic_links=len(np.unique(synth)),s1_synthetic_edge_sets_match=s1_match,categories=summaries)
     out=stage_dir(args.output_dir,args.scenario,stage)
     publish(out,ids,pairs,logits,cats,manifest)
     read_stage(args.output_dir,args.scenario,stage,provenance,plan,ids,dev,previous)
@@ -390,7 +428,11 @@ def self_test():
     plan = build_plan()
     require(plan['final_expected']['synthetic_edges_each'] == 110344 and
             plan['final_expected']['mixed_edges_B'] == 601980, 'Fixed budgets differ')
-    print('[PLAN OK] Original Step 21.3 fingerprint reproduced without docs/ input.')
+    dynamic = build_plan(27002, 820909, 3300, 3, plan['shared_artifacts'])
+    require(dynamic == plan, 'Dynamic reference budgets differ')
+    small = build_plan(5, 1, 3, 3, {})
+    require(plan_budgets(small, 1) == [0, 0, 0, 1, 1], 'Small-graph rounding mismatch')
+    print('[PLAN OK] Dynamic budgets reproduce the original plan; small-graph rounding verified.')
     # Exact streaming selection against full sort, including ties crossing windows.
     rng=np.random.default_rng(42)
     class Toy:
@@ -401,7 +443,7 @@ def self_test():
         p=decode_ordinals(span,np.arange(candidate_count(span),dtype=np.int64))
         require(len({tuple(x) for x in p})==len(p) and np.all(p[:,0]!=p[:,1]),'Enumeration failure')
         scores=Toy().score_logits(z,torch.from_numpy(p)).numpy()
-        for k in (1,7,len(p)):
+        for k in (0,1,7,len(p)):
             q,s=select_category(Toy(),z,span,k,chunk=3,window=8)
             order=np.lexsort((np.arange(len(p)),-scores))[:k]
             require(np.array_equal(q,p[order]) and np.array_equal(s,scores[order]),'Top-k brute-force mismatch')
@@ -458,7 +500,9 @@ def main():
     args=parser.parse_args()
     if args.self_test: self_test()
     elif args.verify_inputs:
-        load_inputs(args); print('[INPUTS OK] Fixed selection plan, T6, checkpoint and synthetic features verified; no generation.')
+        plan, _, _, _, provenance = load_inputs(args)
+        print(json.dumps(plan, indent=2, allow_nan=False))
+        print(f"[INPUTS OK] Dynamic selection plan {provenance['plan_sha256']}; no generation.")
     elif args.smoke_test: run(args,smoke=True)
     else:
         if args.scenario is None or args.stage is None: parser.error('--generate requires --scenario and --stage')
