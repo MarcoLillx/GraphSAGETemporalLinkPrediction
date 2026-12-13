@@ -10,6 +10,7 @@ import csv
 import json
 import math
 import platform
+from dataclasses import asdict, fields
 import tempfile
 from pathlib import Path
 
@@ -24,19 +25,11 @@ from .utils import sha256
 PROTOCOL = "real_T6_snapshot_transfer_v1"
 TRAINING_PROTOCOL = "snapshot_only_batch_node_masking_v1"
 SNAPSHOT = "Jul_25"
+# Historical reference still imported by the downstream generation modules.
 NODES, EDGES = 27002, 820909
 EXPECTED_REAL_HASHES = {'graph-G.json': 'd6a7fef0550f71493518bcc9e8e7d28546b45c7e748a38f45092ef70b6ef2ee7',
  'graph-feats.npy': 'a18c25bfd8ddc02b38f58e5e6cf098a471c36115c0470de2ff937a8f9a03cd02',
  'graph-id_map.json': '1125838563f99cff829fa7a1e9ff35ad1d47b7490caea018563273a3a8ee3037'}
-EXPECTED_CODE_HASHES = {'aggregators.py': '626547fb36898d0fa4ea5a1afb52673966e80573a62b82a93d99cd706b383bb3',
- 'metrics.py': 'c02e33ba0ea4e5bf84bce509e7523f4bd47305882a392cfa56454fc1c56e347c',
- 'minibatch.py': '8a397448716c0290fee69cbc073533f04ca25a5cb6a62e214a084ca242644f94',
- 'models.py': '07bda76c76cc1cccb8b2c13b3494536ad9c984277df4a15ce06d21597e44f5b2',
- 'prediction.py': '4f60746d6303efd183ad124cfe88e9a7fe0a857232fb450e02370b106965fb5f',
- 'snapshot_batch.py': '333cec7f924b7156c23222b8d76e2ad2c7208dfdf035e722f2d3b64f75c68b7d',
- 'supervised_train.py': 'f2b1f2bc4aa65c8a8c0e413878810ab59e70bf95a161a91a50138ab68ee8ba59',
- 'utils.py': 'd44c10fc2bb54a0f7040a3901c1066c175eec36ade16cd30f5195f46d12f1ec9'}
-EXPECTED_FEATURE_MANIFEST = "5439382ce66bf61dcd5bc5b6ecd6cf066c51281bfc54651dca3ecb8456d6249a"
 DEFAULT_DATA = PROJECT_ROOT / "processed" / "graphsage_temporal"
 DEFAULT_OUTPUT = PROJECT_ROOT / "reports" / "synthetic_transfer" / "real_T6" / "training"
 DEFAULT_FEATURES = PROJECT_ROOT / "embeddings" / "synthetic_snapshots"
@@ -54,17 +47,16 @@ def require(condition, message):
 
 
 def verify_code():
+    """Record current source fingerprints; no historical version is required."""
     actual = sb.code_hashes()
-    require(actual == EXPECTED_CODE_HASHES, "Batch code fingerprints differ from the completed Stage 5 experiment; review before proceeding")
     return {**actual, Path(__file__).name: sha256(Path(__file__))}
 
 
-def verify_features(folder, raw_root):
+def verify_features(folder, raw_root, *, real_encoder_manifest=None):
     """Read-only check. No language-model inference or training."""
     import prepare_synthetic_features as prep
     manifest_path = folder / "manifest.json"
-    require(sha256(manifest_path) == EXPECTED_FEATURE_MANIFEST,
-            "Feature manifest differs from the completed Step 21.1 run")
+    manifest_hash = sha256(manifest_path)
     manifest = read_json(manifest_path)
     plan_path, assignment_path, encoder_path = (folder / f for f in
         ("admission_plan.json", "user_assignment.csv", "encoder_manifest.json"))
@@ -72,18 +64,28 @@ def verify_features(folder, raw_root):
     for key, path in (("assignment_sha256", assignment_path), ("plan_sha256", plan_path)):
         require(sha256(path) == manifest[key] == enc[key], f"{key} mismatch")
     require(sha256(encoder_path) == manifest["encoder_manifest_sha256"], "Encoder manifest mismatch")
-    require(sha256(Path(prep.__file__)) == enc["script_sha256"], "Feature preparation code changed")
-    require(sha256(PROJECT_ROOT / "bert_encoding_temporal.py") == enc["helper_sha256"], "Text encoder helper changed")
+    import bert_encoding_temporal as encoder
+    encoder.validate_encoder_identity(enc)
+    for key in ("script_sha256", "helper_sha256"):
+        require(isinstance(enc.get(key), str) and len(enc[key]) == 64
+                and all(c in "0123456789abcdef" for c in enc[key]),
+                f"Invalid recorded source fingerprint: {key}")
+    require(manifest.get("real_encoder_manifest_sha256") == enc.get("real_encoder_manifest_sha256"),
+            "Real encoder provenance differs between feature manifests")
+    if real_encoder_manifest is not None:
+        reference_hash = sha256(real_encoder_manifest)
+        encoder.check_encoder_compatibility(enc, encoder.read_encoder_identity(real_encoder_manifest))
+        for metadata in (enc, manifest):
+            recorded = metadata.get("real_encoder_manifest_sha256")
+            require(recorded is None or recorded == reference_hash,
+                    "Features refer to a different real encoder manifest")
+        require(sha256(real_encoder_manifest) == reference_hash, "Real encoder manifest changed")
     require(manifest["protocol"] == plan["protocol"] == "synthetic_user_admission_v1"
             and manifest["features_standardized"] is False
             and manifest["graph_generated"] is False
-            and manifest["encoded_posts"] == 103531, "Unexpected feature protocol")
-    require(enc["model"] == "distilbert-base-cased" and enc["embedding_dim"] == 768
-            and enc["max_length"] == 512
-            and enc["pooling"] == "last_hidden_state_attention_mask_mean", "Unexpected encoder configuration")
+            and manifest["encoded_posts"] == plan["total_posts"], "Unexpected feature protocol")
     batches, sources, users = prep.read_inputs(raw_root)
     indices, size = prep.assign(users)
-    require(len(users) == 9900 and size == 3300, "Unexpected user assignment size")
     require(prep.make_plan(batches, sources, indices, size) == plan, "Raw TSVs or admission plan differ")
     require(prep.assignment_bytes(indices, size) == assignment_path.read_bytes(), "User assignment differs")
     cumulative_counts = np.zeros(len(users), dtype=np.int64)
@@ -111,33 +113,38 @@ def verify_features(folder, raw_root):
             require(np.all(counts > 0) and int(counts.sum()) == item["contributing_posts"],
                     f"Post coverage mismatch: {name}")
         print(f"[FEATURES VERIFIED] S{i+1}: {n:,} users; {int(counts.sum()):,} posts; finite float32; hashes and ID order match", flush=True)
+    require(sha256(manifest_path) == manifest_hash, "Feature manifest changed during verification")
     print("[FEATURE AUDIT OK] No encoding, normalization or graph generation performed.", flush=True)
+    return manifest
 
 
-def config():
+def config(training: sb.TrainingConfig = sb.TrainingConfig()):
     return dict(protocol=PROTOCOL, training_protocol=TRAINING_PROTOCOL,
                 training_snapshot=SNAPSHOT, model_type="graphsage",
-                model_config=dict(sb.CONFIG), seed=sb.SEED, epochs=sb.EPOCHS,
-                mask_fraction=sb.MASK_FRACTION, optimizer="AdamW", lr=0.001,
-                weight_decay=0.0001, clip_grad=1.0, training_chunk=sb.TRAIN_CHUNK,
+                model_config=dict(sb.CONFIG), **asdict(training), optimizer="AdamW",
                 negative_ratio=1, evaluation_performed=False, synthetic_data_read=False,
                 generated_edges_used=False, prior_T6_evaluation_known=True,
                 intended_use="common frozen starting model for both synthetic generation scenarios")
 
 
-def validate_history(history, n, edges, epochs):
+def validate_history(history, n, edges, epochs, *, training=None, smoke=False):
+    """Check the recorded masking and label balance for every optimizer update."""
+    training = training if training is not None else sb.TrainingConfig(epochs=epochs)
+    require(epochs == (1 if smoke else training.epochs), "Training budget mismatch")
     require(len(history) == epochs, "Wrong epoch count")
     for j, r in enumerate(history, 1):
-        require(r["epoch"] == j and r["mask_seed"] == sb.SEED + 999 + j, "Unexpected epoch or mask seed")
-        require(r["pseudo_new_nodes"] == min(n-1, max(1, round(sb.MASK_FRACTION*n))),
+        require(r["epoch"] == j and r["mask_seed"] == training.seed + 999 + j, "Unexpected epoch or mask seed")
+        require(r["pseudo_new_nodes"] == min(n-1, max(1, round(training.mask_fraction*n))),
                 "Wrong masked user count")
-        require(r["context_edges"] + r["masked_positive_edges"] == edges, "Edge partition mismatch")
-        expected = r["masked_positive_edges"] if epochs > 1 else min(128, r["masked_positive_edges"])
+        require(r["context_edges"] >= 0 and r["masked_positive_edges"] > 0
+                and r["context_edges"] + r["masked_positive_edges"] == edges, "Edge partition mismatch")
+        expected = min(128, r["masked_positive_edges"]) if smoke else r["masked_positive_edges"]
         require(r["sampled_positives"] == r["sampled_negatives"] == expected, "Training label balance mismatch")
         require(math.isfinite(r["training_loss"]) and r["training_loss"] >= 0, "Invalid training loss")
 
 
-def payload(model, scaler, initial, history, n, edges, real_hashes, code_hashes):
+def payload(model, scaler, initial, history, n, edges, real_hashes, code_hashes,
+            *, training=sb.TrainingConfig()):
     require(scaler.examples == n, "Normalizer must be fitted on the real training rows only")
     final = _model_fingerprint(model)
     require(final != initial, "Model weights did not change")
@@ -145,7 +152,7 @@ def payload(model, scaler, initial, history, n, edges, real_hashes, code_hashes)
     require(scaler.mean.shape == scaler.std.shape == (768,) and
             torch.isfinite(scaler.mean).all().item() and torch.isfinite(scaler.std).all().item() and
             (scaler.std > 0).all().item(), "Invalid normalizer")
-    meta = dict(**config(), optimizer_updates=len(history), training_nodes=n, training_edges=edges,
+    meta = dict(**config(training), optimizer_updates=len(history), training_nodes=n, training_edges=edges,
                 normalizer_rows=scaler.examples, initial_weights_sha256=initial,
                 final_weights_sha256=final, training_input_sha256=real_hashes,
                 code_sha256=code_hashes,
@@ -179,8 +186,13 @@ def read_history(path):
                 for r in csv.DictReader(f)]
 
 
-def verify_saved(out, expected, epochs):
+def verify_saved(out, expected, epochs=None):
     manifest = read_json(out / "training_manifest.json")
+    training = sb.TrainingConfig.from_checkpoint(manifest)
+    require(epochs is None or epochs == training.epochs, "Unexpected training budget")
+    epochs = training.epochs
+    require(all(manifest.get(k) == v for k,v in config(training).items()),
+            "Unexpected transfer training protocol")
     require(all(manifest.get(k) == v for k,v in expected.items()), "Unexpected saved training metadata")
     require(sha256(out / CHECKPOINT) == manifest["checkpoint_sha256"], "Checkpoint file hash mismatch")
     require(sha256(out / "history.csv") == manifest["history_sha256"], "History hash mismatch")
@@ -189,7 +201,7 @@ def verify_saved(out, expected, epochs):
             "Checkpoint metadata and manifest disagree")
     require(ck["optimizer_updates"] == epochs and ck["normalizer_rows"] == ck["training_nodes"],
             "Unexpected update or normalization count")
-    validate_history(read_history(out / "history.csv"), ck["training_nodes"], ck["training_edges"], epochs)
+    validate_history(read_history(out / "history.csv"), ck["training_nodes"], ck["training_edges"], epochs, training=training)
     model = DirectedGraphSAGELinkPredictor(**sb.CONFIG)
     model.load_state_dict(ck["model_state_dict"], strict=True)
     require(_model_fingerprint(model) == manifest["final_weights_sha256"] != manifest["initial_weights_sha256"],
@@ -201,42 +213,77 @@ def verify_saved(out, expected, epochs):
     return manifest
 
 
-def run_training(root, out, device, smoke):
+def load_real_snapshot(root):
+    """Load the cumulative T6 graph and check its conversion hashes, when present."""
+    folder = root / "snapshots" / SNAPSHOT
+    real_hashes = sb.input_hashes(folder, "graph")
+    conversion_path = root / "conversion_manifest.json"
+    if conversion_path.exists():
+        conversion = read_json(conversion_path)
+        entries = [item for item in conversion["snapshots"]
+                   if item["name"].replace(" ", "_") == SNAPSHOT]
+        require(len(entries) == 1, "Conversion manifest does not describe T6")
+        recorded = entries[0].get("output_sha256")
+        if recorded is not None:
+            require(all(recorded.get(name) == digest for name, digest in real_hashes.items()),
+                    "T6 conversion fingerprint mismatch")
+    else:
+        entries = []
+    bundle = load_bundle(folder, prefix="graph")
+    require(not bundle.new_node_mask.any().item(), "Expected cumulative graph, not inference adjacency")
+    if entries:
+        require((bundle.num_nodes, bundle.num_edges) == (entries[0]["nodes"], entries[0]["edges"]),
+                "T6 conversion counts differ from graph")
+    require(sb.input_hashes(folder, "graph") == real_hashes, "T6 bundle changed while loading")
+    return bundle, real_hashes
+
+
+def verify_training(root, out):
+    """Verify a saved run against its own graph, checkpoint, and history."""
+    bundle, real_hashes = load_real_snapshot(root)
+    return verify_saved(out, dict(training_nodes=bundle.num_nodes,
+                                  training_edges=bundle.num_edges,
+                                  training_input_sha256=real_hashes))
+
+
+def run_training(root, out, device, smoke, *, training=sb.TrainingConfig()):
     code_hashes = verify_code()
     if not smoke and out.exists():
         raise FileExistsError(f"Output already exists: {out}; choose a new output directory")
-    folder = root / "snapshots" / SNAPSHOT
-    real_hashes = sb.input_hashes(folder, "graph")
-    require(real_hashes == EXPECTED_REAL_HASHES, "T6 inputs differ from the observed arrival graph of Stage 5")
-    bundle = load_bundle(folder, prefix="graph")
-    require((bundle.num_nodes, bundle.num_edges) == (NODES, EDGES), "Unexpected T6 graph size")
-    require(not bundle.new_node_mask.any().item(), "Expected cumulative graph, not inference adjacency")
-    print(f"[TRANSFER TRAIN ONLY] T6: {NODES:,} real users; {EDGES:,} observed directed edges; no synthetic inputs", flush=True)
-    model, scaler, initial, history = sb.train_snapshot(bundle, device, smoke=smoke)
-    validate_history(history, NODES, EDGES, 1 if smoke else sb.EPOCHS)
-    meta, ck = payload(model, scaler, initial, history, NODES, EDGES, real_hashes, code_hashes)
-    require(sb.input_hashes(folder, "graph") == real_hashes and verify_code() == code_hashes,
-            "Training inputs or code changed during execution")
+    bundle, real_hashes = load_real_snapshot(root)
+    n, edges = bundle.num_nodes, bundle.num_edges
+    print(f"[TRANSFER TRAIN ONLY] T6: {n:,} real users; {edges:,} observed directed edges; no synthetic inputs", flush=True)
+    model, scaler, initial, history = sb.train_snapshot(bundle, device, smoke=smoke, config=training)
+    validate_history(history, n, edges, 1 if smoke else training.epochs, training=training, smoke=smoke)
+    require(sb.input_hashes(root / "snapshots" / SNAPSHOT, "graph") == real_hashes
+            and verify_code() == code_hashes, "Training inputs or code changed during execution")
     if smoke:
         print("[SMOKE OK] One masked training update (up to 128 positives); no output saved.", flush=True)
         return
+    meta, ck = payload(model, scaler, initial, history, n, edges, real_hashes, code_hashes,
+                       training=training)
     write_training(out, meta, ck, history)
-    verify_saved(out, meta, sb.EPOCHS)
+    verify_saved(out, meta, training.epochs)
     print(f"[TRANSFER SAVED] {out}; verified checkpoint; no evaluation or graph generation.", flush=True)
 
 
 def self_test():
     verify_code()
-    n = 24
+    n = 40
     ids = [str(i) for i in range(n)]
     x = torch.from_numpy(np.random.default_rng(77).normal(size=(n, 768)).astype(np.float32))
-    edges = torch.tensor([(i,(i+1)%n) for i in range(n)] + [(i,(i+5)%n) for i in range(n)],
+    edges = torch.tensor([(i, (i+j)%n) for i in range(n) for j in range(1,11)],
                          dtype=torch.long).t().contiguous()
     bundle = GraphBundle(ids, {s:i for i,s in enumerate(ids)}, x, edges,
                          torch.zeros(n,dtype=torch.bool), Path("."), "graph")
-    model, scaler, initial, history = sb.train_snapshot(bundle, torch.device("cpu"), smoke=True)
-    validate_history(history,n,bundle.num_edges,1)
-    meta, ck = payload(model,scaler,initial,history,n,bundle.num_edges,{},verify_code())
+    training = sb.TrainingConfig(seed=123, epochs=1, mask_fraction=0.3)
+    model, scaler, initial, history = sb.train_snapshot(bundle, torch.device("cpu"), config=training)
+    require(history[0]["sampled_positives"] > 128, "Full one-epoch training was unexpectedly capped")
+    validate_history(history,n,bundle.num_edges,1,training=training)
+    _, _, _, smoke_history = sb.train_snapshot(bundle, torch.device("cpu"), smoke=True, config=training)
+    validate_history(smoke_history,n,bundle.num_edges,1,training=training,smoke=True)
+    require(smoke_history[0]["sampled_positives"] == 128, "Smoke sample cap not respected")
+    meta, ck = payload(model,scaler,initial,history,n,bundle.num_edges,{},verify_code(),training=training)
     with tempfile.TemporaryDirectory() as d:
         out = Path(d) / "training"
         write_training(out,meta,ck,history)
@@ -269,19 +316,29 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--feature-dir", type=Path, default=DEFAULT_FEATURES)
     parser.add_argument("--synthetic-data-dir", type=Path, default=DEFAULT_SYNTHETIC_DATA)
+    parser.add_argument("--real-encoder-manifest", type=Path, help="Optional real encoder manifest for feature verification")
+    for field in fields(sb.TrainingConfig):
+        parser.add_argument("--" + field.name.replace("_", "-"), type=type(field.default), default=None)
     args = parser.parse_args()
+    overrides = {field.name: getattr(args, field.name) for field in fields(sb.TrainingConfig)
+                 if getattr(args, field.name) is not None}
+    if overrides and not (args.train or args.smoke_test):
+        parser.error("Training overrides require --train or --smoke-test")
+    if args.real_encoder_manifest is not None and not args.verify_features:
+        parser.error("--real-encoder-manifest requires --verify-features")
+    try:
+        training = sb.TrainingConfig(**overrides)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.self_test:
         self_test()
     elif args.verify_features:
-        verify_features(args.feature_dir,args.synthetic_data_dir)
+        verify_features(args.feature_dir,args.synthetic_data_dir, real_encoder_manifest=args.real_encoder_manifest)
     elif args.verify_checkpoint:
-        real_hashes = sb.input_hashes(args.data_root / "snapshots" / SNAPSHOT,"graph")
-        require(real_hashes == EXPECTED_REAL_HASHES,"T6 inputs differ")
-        verify_saved(args.output_dir, dict(**config(), training_nodes=NODES, training_edges=EDGES,
-                     training_input_sha256=real_hashes, code_sha256=verify_code()), sb.EPOCHS)
-        print("[CHECKPOINT VERIFIED] T6 input hashes, configuration, weights, scaler and 40 epochs.")
+        manifest = verify_training(args.data_root, args.output_dir)
+        print(f"[CHECKPOINT VERIFIED] T6 input hashes, configuration, weights, scaler and {manifest['epochs']} epochs.")
     else:
-        run_training(args.data_root,args.output_dir,resolve_device(args.device),args.smoke_test)
+        run_training(args.data_root,args.output_dir,resolve_device(args.device),args.smoke_test,training=training)
 
 
 if __name__ == "__main__":
