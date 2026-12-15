@@ -19,7 +19,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
-from .synthetic_extract import audit, load_real, check, digest, read_json, ROOT, REAL, GROUP, REAL_EDGES, CATS
+from .synthetic_extract import audit, load_real, check, digest, read_json, ROOT, plan_dimensions, CATS
 
 SEED = 42
 PATH_SOURCES = 32
@@ -38,8 +38,10 @@ def cumulative(parts):
 
 
 def synthetic_pairs(parts):
+    """Return cumulative synthetic-only arcs in local synthetic index space."""
+    real_count, _, _ = plan_dimensions(parts[-1]["manifest"]["provenance"])
     p = cumulative(parts)
-    return p[np.all(p >= REAL, axis=1)] - REAL
+    return p[np.all(p >= real_count, axis=1)] - real_count
 
 
 def verify_exports(network_dir, generation_dir, real_dir):
@@ -50,11 +52,12 @@ def verify_exports(network_dir, generation_dir, real_dir):
     check(m['provenance']==provenance, 'Extraction provenance mismatch')
     check(m['source_manifests']=={s:[a['manifest_sha256'] for a in r[s]] for s in r}, 'Source manifest mismatch')
     check(set(m['networks'])==set(NAMES), 'Network names mismatch')
+    real_count, group, real_edges = plan_dimensions(provenance)
     real = load_real(real_dir, r['B'][-1]['ids'], provenance)
     for name in NAMES:
-        sc=name[0]; mixed=name=='B_mixed'; parts=r[sc]; ids=parts[-1]['ids']; lo=0 if mixed else REAL
+        sc=name[0]; mixed=name=='B_mixed'; parts=r[sc]; ids=parts[-1]['ids']; lo=0 if mixed else real_count
         folder=network_dir/name; info=m['networks'][name]
-        expected_edges=REAL_EDGES+len(cumulative(parts)) if mixed else len(synthetic_pairs(parts))
+        expected_edges=real_edges+len(cumulative(parts)) if mixed else len(synthetic_pairs(parts))
         check(info['nodes']==len(ids)-lo and info['edges']==expected_edges, f'{name}: incorrect manifest counts')
         for f in ('nodes.csv','edges.csv'):
             check(digest(folder/f)==info['files'][f], f'{name}: hash mismatch for {f}')
@@ -62,7 +65,7 @@ def verify_exports(network_dir, generation_dir, real_dir):
             reader=csv.reader(f)
             check(next(reader)==['Id','user_type','introduced_snapshot'],'Node header mismatch')
             for i in range(lo,len(ids)):
-                expected=[str(ids[i]),'real' if i<REAL else 'synthetic',str(0 if i<REAL else (i-REAL)//GROUP+1)]
+                expected=[str(ids[i]),'real' if i<real_count else 'synthetic',str(0 if i<real_count else (i-real_count)//group+1)]
                 check(next(reader,None)==expected, f'{name}: node row mismatch at {i}')
             check(next(reader,None) is None,'Extra node rows')
         with (folder/'edges.csv').open(newline='',encoding='utf-8') as f:
@@ -73,7 +76,7 @@ def verify_exports(network_dir, generation_dir, real_dir):
                     check(next(reader,None)==[str(ids[u]),str(ids[v]),'Directed','observed','0','real_to_real',''], 'Observed edge row mismatch')
             for stage,a in enumerate(parts,1):
                 for (u,v),z,c in zip(a['pairs'],a['logits'],a['cats']):
-                    if mixed or (u>=REAL and v>=REAL):
+                    if mixed or (u>=real_count and v>=real_count):
                         expected=[str(ids[u]),str(ids[v]),'Directed','generated',str(stage),CATS[int(c)],str(float(z))]
                         check(next(reader,None)==expected, f'{name}: generated edge row mismatch')
             check(next(reader,None) is None,'Extra edge rows')
@@ -178,15 +181,16 @@ def score_summary(parts,scenario):
 
 
 def mixed_coverage(parts):
+    real_count, group, _ = plan_dimensions(parts[-1]["manifest"]["provenance"])
     out=[]
     for s in (1,2,3):
-        n=REAL+GROUP*s; p=cumulative(parts[:s]); syn=np.all(p>=REAL,axis=1); mixed=~syn
-        syn_set=set(p[syn].ravel().tolist()); mix_set={int(x) for x in p[mixed].ravel() if x>=REAL}
+        n=real_count+group*s; p=cumulative(parts[:s]); syn=np.all(p>=real_count,axis=1); mixed=~syn
+        syn_set=set(p[syn].ravel().tolist()); mix_set={int(x) for x in p[mixed].ravel() if x>=real_count}
         both=len(syn_set&mix_set); either=len(syn_set|mix_set)
-        out.append(dict(snapshot=f'S{s}',synthetic_users=n-REAL,synthetic_link_users=len(syn_set),mixed_link_users=len(mix_set),
-            both=both,synthetic_only=len(syn_set)-both,mixed_only=len(mix_set)-both,neither=n-REAL-either,
-            any_link_users=either,any_link_fraction=either/(n-REAL),real_to_synthetic=int(np.count_nonzero(p[:,0]<REAL)),
-            synthetic_to_real=int(np.count_nonzero(p[:,1]<REAL))))
+        out.append(dict(snapshot=f'S{s}',synthetic_users=n-real_count,synthetic_link_users=len(syn_set),mixed_link_users=len(mix_set),
+            both=both,synthetic_only=len(syn_set)-both,mixed_only=len(mix_set)-both,neither=n-real_count-either,
+            any_link_users=either,any_link_fraction=either/(n-real_count),real_to_synthetic=int(np.count_nonzero(p[:,0]<real_count)),
+            synthetic_to_real=int(np.count_nonzero(p[:,1]<real_count))))
     return out
 
 
@@ -215,7 +219,7 @@ def figures(out,rows,degree_arrays,overlaps,coverage,graphs):
         a=[r for r in rows if r['network']==name]; ax.plot(x,[100*r['user_coverage'] for r in a],'o-',label=LABELS[name],color=COLORS[name])
     ax.plot(x,[100*r['any_link_fraction'] for r in coverage],'s--',color=COLORS['B_mixed'],label='B — Synthetic users with any link')
     ax.set(xticks=x,xticklabels=['S1','S2','S3'],ylim=(0,100),ylabel='Non-isolated synthetic users (%)'); ax.legend(fontsize=8); ax.grid(alpha=.2); savefig(fig,out/'user_coverage.png')
-    fig,ax=plt.subplots(figsize=(5.8,3.5)); o=[r for r in overlaps if r['category']=='all_synthetic_cumulative']; ax.plot(x,[100*r['jaccard'] for r in o],'o-',color='#315e7c'); ax.set(xticks=x,xticklabels=['S1','S2','S3'],ylim=(0,105),ylabel='Edge-set Jaccard similarity (%)'); ax.grid(alpha=.2); savefig(fig,out/'edge_overlap.png')
+    fig,ax=plt.subplots(figsize=(5.8,3.5)); o=[r for r in overlaps if r['category']=='all_synthetic_cumulative']; ax.plot(x,[100*r['jaccard'] if r['jaccard'] is not None else np.nan for r in o],'o-',color='#315e7c'); ax.set(xticks=x,xticklabels=['S1','S2','S3'],ylim=(0,105),ylabel='Edge-set Jaccard similarity (%)'); ax.grid(alpha=.2); savefig(fig,out/'edge_overlap.png')
     # Actual induced subgraphs on the same deterministic, deliberately degree-biased node sample.
     a,b=graphs; n=len(degree_arrays['A_synthetic'][2]); d=degree_arrays['A_synthetic'][2]+degree_arrays['B_synthetic'][2];
     hubs=np.lexsort((np.arange(n),-d))[:min(20,n)]; pool=np.setdiff1d(np.arange(n),hubs); extra=np.random.default_rng(SEED).choice(pool,size=min(100,len(pool)),replace=False); sample=np.sort(np.concatenate((hubs,extra)))
@@ -231,19 +235,20 @@ def figures(out,rows,degree_arrays,overlaps,coverage,graphs):
 
 
 def run_analysis(r,real,out):
+    real_count, group, _ = plan_dimensions(r["A"][-1]["manifest"]["provenance"])
     rows=[]; overlap_rows=[]; degree_arrays={}; all_scores=[]
     for s in 'AB':
         for stage in (1,2,3):
-            p=synthetic_pairs(r[s][:stage]); name=f'{s}_synthetic'; row,deg=describe(GROUP*stage,p,name,f'S{stage}'); rows.append(row)
+            p=synthetic_pairs(r[s][:stage]); name=f'{s}_synthetic'; row,deg=describe(group*stage,p,name,f'S{stage}'); rows.append(row)
             if stage==3: degree_arrays[name]=deg
         all_scores+=score_summary(r[s],s)
     for stage in (1,2,3):
-        n=GROUP*stage; a=synthetic_pairs(r['A'][:stage]); b=synthetic_pairs(r['B'][:stage]); overlap_rows.append(overlap(a,b,n,stage))
+        n=group*stage; a=synthetic_pairs(r['A'][:stage]); b=synthetic_pairs(r['B'][:stage]); overlap_rows.append(overlap(a,b,n,stage))
         for i,cat in enumerate(CATS[:3]):
-            x=r['A'][stage-1]; y=r['B'][stage-1]; aa=x['pairs'][x['cats']==i]-REAL; bb=y['pairs'][y['cats']==i]-REAL
+            x=r['A'][stage-1]; y=r['B'][stage-1]; aa=x['pairs'][x['cats']==i]-real_count; bb=y['pairs'][y['cats']==i]-real_count
             o=overlap(aa,bb,n,stage,cat); overlap_rows.append(o)
-            if i==2: check(o['jaccard']==1.,f'S{stage}: new-to-new control failed')
-    for name,n,p in [('Real_T6',REAL,real),('B_mixed',REAL+3*GROUP,np.concatenate((real,cumulative(r['B']))))]:
+            if i==2: check(o['common_edges']==o['edges_A']==o['edges_B'], f'S{stage}: new-to-new control failed')
+    for name,n,p in [('Real_T6',real_count,real),('B_mixed',real_count+3*group,np.concatenate((real,cumulative(r['B']))))]:
         row,deg=describe(n,p,name,'T6' if name=='Real_T6' else 'S3'); rows.append(row); degree_arrays[name]=deg
     coverage=mixed_coverage(r['B']); write_csv(out/'network_metrics.csv',rows); write_csv(out/'edge_overlap.csv',overlap_rows); write_csv(out/'mixed_user_coverage.csv',coverage); write_csv(out/'score_summary.csv',all_scores)
     degree_rows=[]

@@ -10,6 +10,7 @@ import torch
 from scipy.stats import spearmanr
 from . import synthetic_generation as gen, synthetic_transfer as st, synthetic_extract as ext
 from .models import PROJECT_ROOT
+from .synthetic_analysis import verify_exports
 from .supervised_train import resolve_device, _model_fingerprint
 from .utils import sha256
 
@@ -78,18 +79,27 @@ def write_csv(path,rows):
 
 def verify_inputs(a):
     plan,real,model,scaler,prov=gen.load_inputs(a)
-    results,archived=ext.audit(a.generation_dir)
-    check(prov==archived,'Generation provenance differs from model or inputs')
-    check(ext.read_json(a.extraction_dir/'manifest.json')['source_manifests']=={s:[r['manifest_sha256'] for r in results[s]] for s in 'AB'},'Extraction source mismatch')
-    check(np.array_equal(ext.load_real(a.data_root/'snapshots'/st.SNAPSHOT,results['A'][-1]['ids'],prov),real.edge_index.T.numpy()),'Real adjacency differs')
+    results, observed, extraction = verify_exports(a.extraction_dir, a.generation_dir,
+                                                  a.data_root/'snapshots'/st.SNAPSHOT)
+    archived = extraction['provenance']
+    # Source fingerprints describe the historical producer, not the current reader.
+    # Legacy archives contain only the plan digest, already validated by audit.
+    ignored = {'code_sha256'}
+    if 'selection_plan' not in archived:
+        ignored.add('selection_plan')
+    check({k:v for k,v in prov.items() if k not in ignored} ==
+          {k:v for k,v in archived.items() if k not in ignored},
+          'Generation provenance differs from model or inputs')
+    check(np.array_equal(observed, real.edge_index.T.numpy()), 'Real adjacency differs')
     for stage in (1,2,3):
         ids,_=gen.load_syn(a,stage)
         check(np.array_equal(np.asarray(real.node_ids+ids),results['A'][stage-1]['ids']),'Feature/generation IDs differ')
-    return real,model,scaler,results,prov
+    return real,model,scaler,results,archived
 
 def semantic(model,z,x,scaler,entry,real,n,group,out):
     p=entry['pairs'][entry['cats']==2]; logged=entry['logits'][entry['cats']==2]
     span=gen.spans(real,group,1)[2]; excluded=key(p,n)
+    check(len(p)>0, "S1 has no selected synthetic edges; semantic analysis is undefined")
     rng=np.random.default_rng(42)
     groups={'selected':p,'uniform_nonselected':sample_nonselected(span,excluded,len(p),n,rng),'source_matched_nonselected':matched_controls(p,span,excluded,n,rng)}
     rows=[]; summary=[]; data={}; error=0.
@@ -116,7 +126,8 @@ def permutation(model,scaler,real_x,syn_x,real_edges,parts,stage,device,real,gro
         mask=entry['cats']==c; p=entry['pairs'][mask]; logged=entry['logits'][mask]
         if not len(p): continue
         rng=np.random.default_rng(1000+stage*10+c)
-        size=min(PANEL,len(p),gen.candidate_count(span)-len(p)); check(size>0,'No panel controls')
+        size=min(PANEL,len(p),gen.candidate_count(span)-len(p))
+        if size == 0: continue
         ix=rng.choice(len(p),size,replace=False); selected=p[ix]; controls=sample_nonselected(span,key(p,n),size,n,rng)
         q=np.concatenate([selected,controls]); base=score(model,z,q)
         err=float(np.max(np.abs(base[:size]-logged[ix]))); baseline_errors.append(err)
@@ -134,33 +145,65 @@ def permutation(model,scaler,real_x,syn_x,real_edges,parts,stage,device,real,gro
             for i,((u,v),b,l) in enumerate(zip(q,base,new)):
                 details.append(dict(stage=stage,category=gen.CATS[c],seed=seed,source=entry['ids'][u],target=entry['ids'][v],originally_selected=i<size,baseline_logit=float(b),permuted_logit=float(l)))
         del z
-    return rows,details,max(baseline_errors)
+    return rows,details,max(baseline_errors, default=None)
 
-def examples(data,entry,raw_dir,feature_dir,real,out,results,x3,scaler):
+def requested_pair_key(ids, pair):
+    """Resolve an optional illustrative pair in the current stable ID space."""
+    index = {uid: i for i, uid in enumerate(ids)}
+    check(all(uid in index for uid in pair), 'Requested example ID is unavailable')
+    return index[pair[0]] * len(ids) + index[pair[1]]
+
+
+def examples(data,entry,raw_dir,feature_dir,real,out,results,x3,scaler,
+             *, reciprocal_example=None, context_example=None):
     selected,sc,nc,sl=data['selected']; control,cc,cn,cl=data['uniform_nonselected']
     # Deterministic extrema/quantiles within the explicitly sampled control set.
     cases=[]
     for label,p,rc,zc,l,ix in [('high_cosine_selected',selected,sc,nc,sl,int(np.argmax(sc))),('low_cosine_selected',selected,sc,nc,sl,int(np.argmin(sc))),('high_cosine_sampled_nonselected',control,cc,cn,cl,int(np.argmax(cc)))]:
         cases.append((label,p[ix],rc[ix],zc[ix],l[ix],label.endswith('_selected') and 'nonselected' not in label))
-    ids=list(entry['ids']); index={s:i for i,s in enumerate(ids)}
-    for u,v in [('synthetic:02036','synthetic:01382'),('synthetic:01382','synthetic:02036')]:
-        ix=np.flatnonzero((selected[:,0]==index[u])&(selected[:,1]==index[v]))
-        check(len(ix)==1,'Preserved example missing: '+u+' -> '+v); i=int(ix[0]); cases.append(('preserved_reciprocal_example',selected[i],sc[i],nc[i],sl[i],True))
+    ids=list(entry['ids'])
+    # Choose the lexicographically first reciprocal pair, if one exists.
+    # Both orientations are illustrated, rather than requiring particular IDs.
+    selected_keys = key(selected, len(ids))
+    reverse_keys = key(selected[:, ::-1], len(ids))
+    reciprocal = np.flatnonzero(np.isin(reverse_keys, selected_keys))
+    if reciprocal_example is not None:
+        requested = requested_pair_key(ids, reciprocal_example)
+        reciprocal = reciprocal[selected_keys[reciprocal] == requested]
+        check(len(reciprocal) == 1, 'Requested S1 example is not a selected reciprocal pair')
+    if len(reciprocal):
+        i = int(reciprocal[np.argmin(selected_keys[reciprocal])])
+        j = int(np.flatnonzero(selected_keys == reverse_keys[i])[0])
+        for ix in (i, j):
+            cases.append(('reciprocal_example',selected[ix],sc[ix],nc[ix],sl[ix],True))
     assignment={}
     with (feature_dir/'user_assignment.csv').open(newline='',encoding='utf-8') as f:
         for r in csv.DictReader(f): assignment[r['synthetic_id']]=r['original_account_id']
     rows=[]
     for label,p,rc,zc,l,sel in cases:
         u,v=(ids[int(j)] for j in p); rows.append(dict(case=label,stage=1,scenario='A_and_B',source=u,target=v,selected=sel,raw_cosine=rc,standardized_cosine=zc,logit=float(l),sigmoid=float(1/(1+np.exp(-float(l))))))
-    # Preserve the previously observed context example; identical S3 features,
-    # different prior neighborhoods. Scores taken directly from audited archives.
-    u,v='synthetic:05979','synthetic:09056'
-    final_ids=results['A'][2]['ids']; mapping={s:i for i,s in enumerate(final_ids)}
-    pair=np.array([[mapping[u],mapping[v]]],dtype=np.int64)
-    rc=float(cosine(x3.numpy(),pair-real)[0]); zc=float(cosine(scaler.transform(x3).numpy(),pair-real)[0])
-    for sc in 'AB':
-        a=results[sc][2]; match=np.all(a['pairs']==pair,axis=1); check(match.sum()==1,'Context example missing')
-        l=float(a['logits'][match][0]); rows.append(dict(case='same_link_different_context',stage=3,scenario=sc,source=u,target=v,selected=True,raw_cosine=rc,standardized_cosine=zc,logit=l,sigmoid=float(1/(1+np.exp(-l)))))
+    # Illustrate a common S3 selection with the greatest absolute score change.
+    # Both predictions use the same features and frozen model, but different context.
+    a, b = results['A'][2], results['B'][2]
+    final_ids = a['ids']; n = len(final_ids)
+    pa = np.flatnonzero(np.all(a['pairs'] >= real, axis=1))
+    pb = np.flatnonzero(np.all(b['pairs'] >= real, axis=1))
+    common, ia, ib = np.intersect1d(key(a['pairs'][pa], n), key(b['pairs'][pb], n),
+                                    assume_unique=True, return_indices=True)
+    if context_example is not None:
+        requested = requested_pair_key(final_ids, context_example)
+        keep = common == requested
+        check(int(keep.sum()) == 1, 'Requested S3 example is not selected in both scenarios')
+        common, ia, ib = common[keep], ia[keep], ib[keep]
+    if len(common):
+        ia, ib = pa[ia], pb[ib]
+        # intersect1d sorts by pair key, so argmax breaks ties deterministically.
+        i = int(np.argmax(np.abs(a['logits'][ia].astype(float) - b['logits'][ib])))
+        pair = a['pairs'][ia[i]:ia[i]+1]
+        u,v = (final_ids[int(j)] for j in pair[0])
+        rc=float(cosine(x3.numpy(),pair-real)[0]); zc=float(cosine(scaler.transform(x3).numpy(),pair-real)[0])
+        for scenario, logit in [('A', a['logits'][ia[i]]), ('B', b['logits'][ib[i]])]:
+            l=float(logit); rows.append(dict(case='same_link_different_context',stage=3,scenario=scenario,source=u,target=v,selected=True,raw_cosine=rc,standardized_cosine=zc,logit=l,sigmoid=float(1/(1+np.exp(-l)))))
     # Include only posts available at the time of each illustrated prediction.
     max_stage={}
     for row in rows:
@@ -194,24 +237,31 @@ def figures(out,data,rows):
 def analyze(a):
     if a.output_dir.exists(): raise FileExistsError(a.output_dir)
     real,model,scaler,results,prov=verify_inputs(a); device=resolve_device(a.device); model=model.to(device).eval()
+    real_count, group, _ = ext.plan_dimensions(prov)
+    reciprocal_example = getattr(a, 'reciprocal_example', None)
+    context_example = getattr(a, 'context_example', None)
     edges=real.edge_index.T.contiguous().numpy(); errors={}; rows=[]; details=[]
     a.output_dir.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.features_',dir=a.output_dir.parent) as tmp:
         out=Path(tmp)/'analysis'; out.mkdir()
         _,x=gen.load_syn(a,1); z=gen.encode(model,scaler,real.x,x,edges,device)
-        data,errors['S1']=semantic(model,z,x,scaler,results['A'][0],st.NODES,st.NODES+len(x),3300,out); del z
+        data,errors['S1']=semantic(model,z,x,scaler,results['A'][0],real_count,real_count+len(x),group,out); del z
         _,x3=gen.load_syn(a,3)
-        examples(data,results['A'][0],a.synthetic_data_dir,a.feature_dir,st.NODES,out,results,x3,scaler); del x3
+        examples(data,results['A'][0],a.synthetic_data_dir,a.feature_dir,real_count,out,results,x3,scaler,
+                 reciprocal_example=reciprocal_example, context_example=context_example)
+        del x3
         print('[SEMANTIC OK] S1 selected, uniform and source-matched controls; textual examples saved',flush=True)
         for stage in (2,3):
             _,x=gen.load_syn(a,stage)
             for sc in 'AB':
-                r,d,e=permutation(model,scaler,real.x,x,edges,results[sc],stage,device,st.NODES,3300)
+                r,d,e=permutation(model,scaler,real.x,x,edges,results[sc],stage,device,real_count,group)
                 rows.extend(dict(scenario=sc,**v) for v in r); details.extend(dict(scenario=sc,**v) for v in d); errors[f'{sc}_S{stage}']=e
-                print(f'[PERMUTATION OK] {sc} S{stage}: {len(r)} category/seed comparisons; max baseline error={e:.6g}',flush=True)
+                error_label = f'{e:.6g}' if e is not None else 'not applicable'
+                print(f'[PERMUTATION OK] {sc} S{stage}: {len(r)} category/seed comparisons; max baseline error={error_label}',flush=True)
+        check(bool(rows), 'No eligible selected/non-selected permutation panels')
         write_csv(out/'permutation_summary.csv',rows); write_csv(out/'permutation_pairs.csv',details); figures(out,data,rows)
         check(_model_fingerprint(model)==prov['weights_sha256'],'Model weights changed')
-        m=dict(protocol='synthetic_feature_contribution_v1',provenance=prov,source_manifests={s:[v['manifest_sha256'] for v in results[s]] for s in 'AB'},code_sha256=sha256(Path(__file__)),device=str(device),environment=gen.runtime_environment(),seeds=list(SEEDS),panel_per_group=PANEL,permutation='within_admission_group_synthetic_features_only',baseline_max_abs_errors=errors,baseline_tolerance=REPRO_TOL,training=False,graph_modified=False,ground_truth_available=False,files={p.name:sha256(p) for p in sorted(out.iterdir())})
+        m=dict(protocol='synthetic_feature_contribution_v1',provenance=prov,source_manifests={s:[v['manifest_sha256'] for v in results[s]] for s in 'AB'},code_sha256=sha256(Path(__file__)),device=str(device),environment=gen.runtime_environment(),seeds=list(SEEDS),panel_per_group=PANEL,permutation='within_admission_group_synthetic_features_only',qualitative_selection='cosine extrema; optional requested pairs, otherwise first reciprocal pair and shared S3 pair with largest absolute logit change, if available',requested_reciprocal_example=reciprocal_example,requested_context_example=context_example,baseline_max_abs_errors=errors,baseline_tolerance=REPRO_TOL,training=False,graph_modified=False,ground_truth_available=False,files={p.name:sha256(p) for p in sorted(out.iterdir())})
         (out/'manifest.json').write_text(json.dumps(m,indent=2,allow_nan=False)+'\n',encoding='utf-8')
         if a.output_dir.exists(): raise FileExistsError(a.output_dir)
         out.rename(a.output_dir)
@@ -225,14 +275,22 @@ def self_test():
     check(np.allclose(cosine(x,np.array([[0,1],[0,2],[0,0]])),[0,-1,1]),'Cosine failure')
     s=np.array([3.,2.,1.]); r=rank_stats(p,s,s,4,2); check(np.isclose(r['spearman'],1) and r['panel_top_k_jaccard']==1 and r['mean_abs_logit_change']==0,'Rank identity failure')
     r=rank_stats(p,s,-s,4,1); check(np.isclose(r['spearman'],-1) and r['panel_top_k_jaccard']==0,'Rank reversal failure')
-    print('[SELF-TEST OK] Sampling, source matching, cosine and rank sensitivity. No project data read.')
+    check(requested_pair_key(['a','b','c'], ('b','c')) == 5, 'Example key mismatch')
+    try: requested_pair_key(['a','b'], ('a','missing'))
+    except ValueError: pass
+    else: raise AssertionError('Unknown example ID accepted')
+    print('[SELF-TEST OK] Sampling, source matching, cosine, rank sensitivity and optional example IDs. No project data read.')
 
 def main():
     p=argparse.ArgumentParser(description=__doc__); m=p.add_mutually_exclusive_group(required=True)
     for name in ('self-test','verify-only','analyze'): m.add_argument('--'+name,action='store_true')
     p.add_argument('--device',choices=('cpu','cuda','auto'),default='auto')
     p.add_argument('--data-root',type=Path,default=st.DEFAULT_DATA); p.add_argument('--training-dir',type=Path,default=st.DEFAULT_OUTPUT); p.add_argument('--feature-dir',type=Path,default=st.DEFAULT_FEATURES); p.add_argument('--synthetic-data-dir',type=Path,default=st.DEFAULT_SYNTHETIC_DATA); p.add_argument('--generation-dir',type=Path,default=gen.OUTPUT); p.add_argument('--extraction-dir',type=Path,default=PROJECT_ROOT/'reports/synthetic_networks'); p.add_argument('--output-dir',type=Path,default=OUT)
+    p.add_argument('--reciprocal-example', nargs=2, metavar=('SOURCE','TARGET'), help='Optional selected reciprocal S1 pair for qualitative illustration')
+    p.add_argument('--context-example', nargs=2, metavar=('SOURCE','TARGET'), help='Optional shared synthetic S3 pair for qualitative illustration')
     a=p.parse_args()
+    if (a.reciprocal_example or a.context_example) and not a.analyze:
+        p.error('Example selection options require --analyze')
     if a.self_test: self_test()
     elif a.verify_only: verify_inputs(a); print('[FEATURE INPUTS OK] No outputs written.')
     else: analyze(a)
