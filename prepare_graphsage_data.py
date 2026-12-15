@@ -1,30 +1,15 @@
 #!/usr/bin/env python3
-"""Converte i sei snapshot reali in bundle GraphSAGE e contesti induttivi sicuri.
+"""Convert real snapshots into GraphSAGE bundles and inductive contexts.
 
-Eseguire dalla root GraphSAGETemporalLinkPrediction:
-    python prepare_graphsage_data.py --through 2022
-    python prepare_graphsage_data.py
+For snapshot t, export the observed graph, stable append-only node indices,
+and raw user features. For transition t -> t+1, the inference graph contains
+all nodes and features available at t+1, but only observed edges from t.
+Future positive edges are stored separately for evaluation.
 
-Per ogni t produce:
-  processed/graphsage_temporal/snapshots/<t>/graph-{G.json,id_map.json,feats.npy,class_map.json}
-
-Per ogni passaggio t -> t+1 produce:
-  processed/graphsage_temporal/transitions/<t>__to__<t+1>/
-     inference-G.json           : nodi V_(t+1), SOLTANTO archi E_t
-     inference-id_map.json       : indici append-only, stabili per gli utenti esistenti
-     inference-feats.npy        : feature disponibili in t+1
-     inference-class_map.json   : etichetta tecnica fittizia, NON ground truth
-     positive_edges.edg         : archi E_(t+1)\\E_t, SOLO per valutazione
-     metadata.json
-
-IMPORTANTE: l'assenza degli archi futuri nel grafo di inferenza e' intenzionale.
-Il formato node-link usa `links` per compatibilita' con il codice GraphSAGE storico.
-I file class_map sono placeholder (tutti 0) per il loader TF1; NON sono label
-per addestrare un classificatore e NON realizzano da soli il link predictor.
-Le feature sono float32 grezze: la normalizzazione andra' adattata sul SOLO
-training e riusata su t+1 senza rifitting.
-
-Non modifica dataset/, embeddings/ ne' il codice GraphSAGE originale.
+Outputs use the legacy node-link format under processed/graphsage_temporal/.
+class_map is an all-zero compatibility placeholder, not a training target.
+Feature normalization is fitted downstream on training data only. Source
+CSV, edge lists and embedding files are read-only.
 """
 
 from __future__ import annotations
@@ -48,14 +33,16 @@ from graphsage.utils import sha256
 
 
 class ConversionError(ValueError):
-    """Incompatibilita' tra i dati che rende pericolosa la conversione."""
+    """Raised when incompatible inputs make graph conversion unsafe."""
 
 
 def slug(name: str) -> str:
+    """Convert snapshot whitespace to underscores for artifact paths."""
     return re.sub(r"\s+", "_", name)
 
 
 def atomic_path(target: Path, writer) -> None:
+    """Write a binary artifact atomically without exposing partial output."""
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".tmp_", suffix=target.suffix, dir=target.parent)
     try:
@@ -70,6 +57,7 @@ def atomic_path(target: Path, writer) -> None:
 
 
 def write_json(target: Path, payload: Any) -> None:
+    """Serialize graph metadata using the existing JSON format."""
     def writer(handle):
         text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         handle.write(text.encode("utf-8"))
@@ -77,10 +65,12 @@ def write_json(target: Path, payload: Any) -> None:
 
 
 def write_npy(target: Path, data: np.ndarray) -> None:
+    """Write a NumPy feature matrix without pickled objects."""
     atomic_path(target, lambda handle: np.save(handle, data, allow_pickle=False))
 
 
 def write_edge_list(target: Path, edges: set[tuple[str, str]], idx: dict[str, int]) -> None:
+    """Write directed pairs in stable source and target index order."""
     def writer(handle):
         for a, b in sorted(edges, key=lambda x: (idx[x[0]], idx[x[1]])):
             handle.write(f"{a}\t{b}\n".encode("utf-8"))
@@ -89,7 +79,7 @@ def write_edge_list(target: Path, edges: set[tuple[str, str]], idx: dict[str, in
 
 def write_node_link(target: Path, ordered_ids: list[str], idx: dict[str, int],
                     edges: set[tuple[str, str]], test_nodes: set[str]) -> None:
-    """Scrittura in streaming: evita un secondo elenco enorme di archi JSON."""
+    """Stream nodes and sorted links without building a second large edge list."""
     def writer(handle):
         handle.write(b'{"directed":true,"multigraph":false,"graph":{},"nodes":[')
         for i, uid in enumerate(ordered_ids):
@@ -109,7 +99,8 @@ def write_node_link(target: Path, ordered_ids: list[str], idx: dict[str, int],
 
 
 def assert_available_output(out_dir: Path, force: bool) -> None:
-    # --force permette solo il rifacimento dei prodotti della conversione.
+    """Prevent accidental overwrite of an existing conversion."""
+    # --overwrite permits replacing conversion outputs only.
     if out_dir.exists() and any(out_dir.iterdir()) and not force:
         raise ConversionError(
             f"Output esistente: {out_dir}. Non sovrascrivo automaticamente. "
@@ -119,6 +110,7 @@ def assert_available_output(out_dir: Path, force: bool) -> None:
 
 
 def check_manifest(sources: list[dict], embeddings_dir: Path) -> dict:
+    """Check that the embedding manifest matches the selected dataset prefix."""
     p = embeddings_dir / "manifest.json"
     if not p.is_file():
         raise ConversionError(f"Manifest degli embedding mancante: {p}")
@@ -135,9 +127,10 @@ def check_manifest(sources: list[dict], embeddings_dir: Path) -> dict:
 
 
 def vector_matrix(path: Path, ordered_ids: list[str]) -> np.ndarray:
+    """Align raw user vectors to graph indices and validate dimensions and dtype."""
     if not path.is_file():
         raise ConversionError(f"Dizionario delle feature mancante: {path}")
-    # Aprire pickle soltanto da fonti fidate (qui sono stati generati localmente).
+    # Only unpickle trusted, locally generated embedding files.
     with path.open("rb") as f:
         mapping = pickle.load(f)
     if not isinstance(mapping, dict) or any(type(k) is not int for k in mapping):
@@ -169,13 +162,14 @@ def vector_matrix(path: Path, ordered_ids: list[str]) -> np.ndarray:
 def write_bundle(folder: Path, prefix: str, ordered_ids: list[str],
                  id_map: dict[str, int], graph_edges: set[tuple[str, str]],
                  features: np.ndarray, test_nodes: set[str], *, dry_run: bool) -> None:
+    """Export a graph, node index, feature matrix and compatibility labels."""
     if dry_run:
         return
     folder.mkdir(parents=True, exist_ok=True)
     write_node_link(folder / f"{prefix}-G.json", ordered_ids, id_map, graph_edges, test_nodes)
     write_json(folder / f"{prefix}-id_map.json", id_map)
     write_npy(folder / f"{prefix}-feats.npy", features)
-    # OBBLIGATORIO per `utils.load_data` della vecchia repo; mai come target reale.
+    # Legacy format placeholder; never use it as a supervised target.
     write_json(folder / f"{prefix}-class_map.json", {uid: 0 for uid in ordered_ids})
 
 
@@ -204,6 +198,7 @@ def verify_report_if_available(path: Path | None) -> None:
 
 
 def execute(args: argparse.Namespace) -> None:
+    """Build the selected snapshot prefix and temporally isolated transitions."""
     sources, _all_posts, additions = collect_snapshots(args.dataset_root, args.through)
     del _all_posts
     embedding_manifest_path = args.embeddings_dir / "manifest.json"
@@ -273,7 +268,7 @@ def execute(args: argparse.Namespace) -> None:
               f"feats={X.shape}, nuovi={len(new_ids):,}")
 
         if prior_snapshot is not None:
-            # CRITICO: solo archi storici nel grafo usato per inferenza al tempo t.
+            # Keep only historical edges in the arrival-time inference context.
             positive_edges = current_edges - prior_edges
             num_old_old = sum((a not in new_ids) and (b not in new_ids)
                               for a, b in positive_edges)
@@ -339,6 +334,7 @@ def execute(args: argparse.Namespace) -> None:
 
 
 def get_args() -> argparse.Namespace:
+    """Parse conversion inputs, output location and overwrite policy."""
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--dataset-root", type=Path, default=ROOT / "dataset")

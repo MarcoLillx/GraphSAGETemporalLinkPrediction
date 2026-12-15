@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Controlla i dizionari DistilBERT temporali senza modificarli né rigenerarli.
+"""Independently verify real temporal embedding dictionaries and manifests.
 
-Da eseguire nella radice di GraphSAGETemporalLinkPrediction:
-    python verify_embeddings.py
-    python verify_embeddings.py --spot-check 8 --device cuda
+Check IDs, shape, dtype, finite values and cumulative user means against the
+original CSV files. An optional spot-check recomputes a small sample of post
+vectors using the recorded encoder identity when available.
 
-Confronta ID, dimensioni, valori numerici e medie per utente con i CSV di
-ciascuno snapshot. Confronta inoltre i fingerprint dei CSV con manifest.json.
-Lo spot-check opzionale ricodifica pochi post per testare anche il modello.
+This verifier reads artifacts without modifying or regenerating them.
 """
 
 from __future__ import annotations
@@ -32,11 +30,13 @@ from bert_encoding_temporal import (
 
 
 def require(condition: bool, message: str) -> None:
+    """Raise a validation error when an embedding invariant fails."""
     if not condition:
         raise ValueError(message)
 
 
 def read_json(path: Path) -> dict:
+    """Load a JSON object and reject unexpected top-level types."""
     require(path.is_file(), f"File mancante: {path}")
     with path.open("r", encoding="utf-8") as handle:
         data = json.load(handle)
@@ -45,8 +45,9 @@ def read_json(path: Path) -> dict:
 
 
 def read_pickle(path: Path) -> dict:
+    """Load a trusted embedding dictionary."""
     require(path.is_file(), f"File mancante: {path}")
-    # Leggere esclusivamente file .pkl creati sul proprio computer o da fonti fidate.
+    # Only unpickle trusted, locally generated artifacts.
     with path.open("rb") as handle:
         obj = pickle.load(handle)
     require(isinstance(obj, dict), f"{path.name}: atteso dizionario Python")
@@ -54,6 +55,7 @@ def read_pickle(path: Path) -> dict:
 
 
 def check_keys(dct: dict, expected: set[int], label: str) -> None:
+    """Require exact correspondence between integer IDs and CSV records."""
     require(all(type(key) is int for key in dct),
             f"{label}: tutte le chiavi devono essere interi Python (non stringhe)")
     actual = set(dct)
@@ -68,6 +70,7 @@ def check_keys(dct: dict, expected: set[int], label: str) -> None:
 
 
 def vector_as_numpy(value: object, key: int, label: str) -> np.ndarray:
+    """Validate one CPU embedding and expose its float32 NumPy values."""
     import torch
 
     if isinstance(value, torch.Tensor):
@@ -91,12 +94,14 @@ def vector_as_numpy(value: object, key: int, label: str) -> np.ndarray:
 
 
 def check_vectors(dct: dict, label: str) -> None:
+    """Validate every embedding in a dictionary."""
     for key, value in dct.items():
         vector_as_numpy(value, key, label)
 
 
 def verify_manifest(manifest: dict, sources: list[dict], output_dir: Path,
                     through: str) -> None:
+    """Verify the dataset fingerprint and encoder metadata for the selected prefix."""
     require(manifest.get("snapshots") == sources,
             "manifest.json: fingerprint/metadata dei CSV diversi da quelli "
             "usati nella generazione. Verificare che il dataset non sia cambiato.")
@@ -148,8 +153,8 @@ def verify_user_averages(
     sources: list[dict],
     output_dir: Path,
 ) -> None:
-    # Stessa definizione matematica del generatore: media cumulativa degli
-    # embedding di ciascun post effettivamente pubblicato entro lo snapshot.
+    """Independently reconstruct prefix-only user means for comparison."""
+    # Recompute the same cumulative mean independently of the generator.
     sums: dict[int, np.ndarray] = {}
     counts: dict[int, int] = {}
     for src, new_posts in zip(sources, additions):
@@ -162,7 +167,7 @@ def verify_user_averages(
             if uid not in sums:
                 sums[uid] = np.zeros(EMBEDDING_DIM, dtype=np.float64)
                 counts[uid] = 0
-            # I post sono già stati verificati per forma, tipo e finitezza.
+            # Post shape, dtype and finite values have already been checked.
             sums[uid] += vector_as_numpy(posts[pid], pid, "post_embeddings")
             counts[uid] += 1
 
@@ -195,6 +200,7 @@ def verify_user_averages(
 
 def spot_check_post_content(post_df, posts: dict, n: int, device: str,
                             manifest: dict, local_files_only: bool = False) -> None:
+    """Re-encode a deterministic post sample and compare numerical values."""
     from bert_encoding_temporal import (encode_chunk, load_encoder, encoder_identity,
                                         check_encoder_compatibility)
 
@@ -225,6 +231,7 @@ def spot_check_post_content(post_df, posts: dict, n: int, device: str,
 
 
 def main(args: argparse.Namespace) -> None:
+    """Validate saved post and user embeddings without writing files."""
     sources, post_df, additions = collect_snapshots(args.dataset_root, args.through)
     out = args.output_dir
     manifest = read_json(out / "manifest.json")
@@ -250,6 +257,7 @@ def main(args: argparse.Namespace) -> None:
 
 
 def cli_args() -> argparse.Namespace:
+    """Parse artifact paths and optional inference spot-check settings."""
     parser = argparse.ArgumentParser(description="Verifica gli embedding del progetto GraphSAGE temporale")
     parser.add_argument("--dataset-root", type=Path, default=ROOT / "dataset")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "embeddings")

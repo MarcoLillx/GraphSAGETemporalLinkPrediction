@@ -1,23 +1,14 @@
 #!/usr/bin/env python3
-"""DistilBERT embeddings for real, cumulative GraphSAGE temporal snapshots.
+"""Generate cumulative text embeddings for the real temporal snapshots.
 
-Compatible with the project layout:
-GraphSAGETemporalLinkPrediction/
-    bert_encoding_temporal.py
-    dataset/{2016-2021,2022,2023,2024,Jan-Jul 25,Jul 25}/
-        posts_current_snapshot.csv
-        posts_incremental.csv
-    embeddings/   (automatically created)
+Each unique post is encoded once with frozen DistilBERT. Attention-mask mean
+pooling yields 768-dimensional post vectors. User features are the mean of
+all posts available up to the current snapshot, accumulated in float64 and
+stored as float32. Future posts never contribute to earlier snapshots.
 
-NO synthetic data, NO generated/reassigned post IDs, NO edits to CSVs.
-
-Embedding approach follows the professor's bert_encoding.py:
-  distilbert-base-cased, last_hidden_state mean pooled -> 768-dimensional
-  post features, mean across each user's available posts -> user features.
-
-Differences: batched GPU processing, attention-mask-aware token averaging,
-chunked atomic checkpoints, strict source/model identity checks on resume,
-per-snapshot cumulative aggregation and a reproducibility manifest.
+Input: dataset/<snapshot>/posts_current_snapshot.csv and posts_incremental.csv.
+Output: embeddings/ with post/user dictionaries, resumable checkpoints and
+an encoder provenance manifest. Original CSV files are never modified.
 """
 
 from __future__ import annotations
@@ -62,6 +53,7 @@ def atomic_pickle(path: Path, data: Any) -> None:
 
 
 def atomic_json(path: Path, data: dict) -> None:
+    """Write a JSON manifest atomically in the destination directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, tmp = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=path.parent)
     try:
@@ -76,6 +68,7 @@ def atomic_json(path: Path, data: dict) -> None:
 
 
 def read_posts(path: Path) -> pd.DataFrame:
+    """Read and validate canonical IDs, text and timestamps without losing precision."""
     if not path.is_file():
         raise FileNotFoundError(f"File mancante: {path}")
     # str prevents 18-digit post IDs from being silently converted to floats.
@@ -111,7 +104,7 @@ def data_fingerprint(df: pd.DataFrame) -> str:
     """
     digest = hashlib.sha256()
     for start in range(0, len(df), 3000):
-        payload = df.iloc[start:start+3000][list(REQUIRED_COLUMNS)].to_csv(
+        payload = df.iloc[start:start + 3000][list(REQUIRED_COLUMNS)].to_csv(
             index=False, header=False, lineterminator="\n"
         )
         digest.update(payload.encode("utf-8"))
@@ -133,7 +126,8 @@ def ensure_same(existing: pd.DataFrame, observed: pd.DataFrame, title: str) -> N
 
 
 def collect_snapshots(dataset_root: Path, through: str) -> tuple[list[dict], pd.DataFrame, list[pd.DataFrame]]:
-    selected = SNAPSHOTS[:SNAPSHOTS.index(through) + 1]
+    """Validate a cumulative snapshot prefix and return each post exactly once."""
+    selected = SNAPSHOTS[: SNAPSHOTS.index(through) + 1]
     metadata: list[dict] = []
     additions: list[pd.DataFrame] = []
     previous: pd.DataFrame | None = None
@@ -223,6 +217,7 @@ def check_metadata(path: Path, sources: list[dict], save_every: int, model_name:
 
 
 def find_completed(checkpoint_dir: Path, expected_ids: list[int]) -> int:
+    """Return the length of the contiguous, validated checkpoint prefix."""
     files = sorted(checkpoint_dir.glob("part_*.pkl"))
     position = 0
     for file in files:
@@ -236,7 +231,7 @@ def find_completed(checkpoint_dir: Path, expected_ids: list[int]) -> int:
             raise ValueError(f"Checkpoint non valido: {file}") from exc
         if not isinstance(start, int) or start != position:
             raise ValueError(f"Checkpoint con intervallo non contiguo: {file}")
-        if not isinstance(ids, list) or not ids or ids != expected_ids[start:start+len(ids)]:
+        if not isinstance(ids, list) or not ids or ids != expected_ids[start:start + len(ids)]:
             raise ValueError(f"Checkpoint con ID diversi dal dataset: {file}")
         if not isinstance(vectors, np.ndarray) or vectors.shape != (len(ids), EMBEDDING_DIM) \
                 or vectors.dtype != np.float32 or not np.isfinite(vectors).all():
@@ -350,6 +345,7 @@ def read_encoder_identity(path: Path) -> dict:
 
 def load_encoder(model_name: str, device: str, *, revision: str | None = None,
                  local_files_only: bool = False):
+    """Load the tokenizer and frozen encoder from the same model revision."""
     try:
         import torch
         from transformers import DistilBertModel, DistilBertTokenizer
@@ -377,11 +373,12 @@ def load_encoder(model_name: str, device: str, *, revision: str | None = None,
 
 def encode_chunk(texts: list[str], tokenizer, model, device: str,
                  batch_size: int, max_length: int) -> np.ndarray:
+    """Encode text batches using attention-mask mean pooling in inference mode."""
     import torch
     vectors = []
     with torch.inference_mode():
         for i in range(0, len(texts), batch_size):
-            sub = texts[i:i+batch_size]
+            sub = texts[i:i + batch_size]
             tok = tokenizer(sub, padding=True, truncation=True,
                             max_length=max_length, return_tensors="pt")
             tok = {k: v.to(device) for k, v in tok.items()}
@@ -395,13 +392,14 @@ def encode_chunk(texts: list[str], tokenizer, model, device: str,
 
 def write_post_embeddings(checkpoint_dir: Path, target: Path,
                           expected_ids: list[int]) -> dict[int, Any]:
+    """Assemble validated shards into the legacy-compatible post dictionary."""
     import torch
     result: dict[int, Any] = {}
     count = 0
     for file in sorted(checkpoint_dir.glob("part_*.pkl")):
         with file.open("rb") as f:
             part = pickle.load(f)
-        if part["start"] != count or part["ids"] != expected_ids[count:count+len(part["ids"])]:
+        if part["start"] != count or part["ids"] != expected_ids[count:count + len(part["ids"])]:
             raise ValueError(f"Checkpoint non coerente durante l'assemblaggio: {file}")
         for post_id, vec in zip(part["ids"], part["vectors"]):
             # Store CPU torch tensors, compatible with the professor's output.
@@ -416,6 +414,7 @@ def write_post_embeddings(checkpoint_dir: Path, target: Path,
 
 def write_user_features(additions: list[pd.DataFrame], post_embs: dict,
                         output_dir: Path) -> list[dict]:
+    """Export cumulative user means without accessing later posts."""
     import torch
     sums: dict[int, np.ndarray] = {}
     counts: dict[int, int] = {}
@@ -445,6 +444,7 @@ def write_user_features(additions: list[pd.DataFrame], post_embs: dict,
 
 
 def run(args: argparse.Namespace) -> None:
+    """Validate inputs or execute the resumable real-data encoding pipeline."""
     if args.batch_size < 1 or args.save_every < 1:
         raise ValueError("--batch-size e --save-every devono essere maggiori di zero")
     if not 1 <= args.max_length <= 512:
@@ -506,7 +506,7 @@ def run(args: argparse.Namespace) -> None:
             texts = post_df["content"].iloc[start:end].astype(str).tolist()
             arr = encode_chunk(texts, tokenizer, model, device,
                                args.batch_size, args.max_length)
-            if arr.shape != (end-start, EMBEDDING_DIM) or not np.isfinite(arr).all():
+            if arr.shape != (end - start, EMBEDDING_DIM) or not np.isfinite(arr).all():
                 raise ValueError(f"Embedding non validi nel blocco {start}:{end}")
             part = {"start": start, "ids": expected_ids[start:end], "vectors": arr}
             path = checkpoint_dir / f"part_{start:09d}_{end:09d}.pkl"
@@ -534,6 +534,7 @@ def run(args: argparse.Namespace) -> None:
 
 
 def parse_args(argv=None) -> argparse.Namespace:
+    """Parse the encoding configuration and optional validation modes."""
     parser = argparse.ArgumentParser(description="Embedding temporali DistilBERT con checkpoint ripristinabili")
     parser.add_argument("--dataset-root", type=Path, default=ROOT / "dataset")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "embeddings")
