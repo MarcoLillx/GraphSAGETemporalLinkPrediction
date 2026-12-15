@@ -33,8 +33,9 @@ GraphSAGETemporalLinkPrediction/
 ├── prepare_synthetic_features.py    # Synthetic admission and text encoding
 ├── verify_embeddings.py             # Real embedding checks
 ├── verify_graphsage_conversion.py   # Bundle and temporal integrity checks
-├── requirements.txt                 # Python dependencies
-├── Dockerfile                       # Container configuration
+├── requirements.txt                 # Shared, version-pinned Python requirements
+├── Dockerfile                       # CPU or CUDA 12.8 container
+├── .dockerignore                    # Restricted build context
 ├── LICENSE.txt
 └── README.md
 ```
@@ -62,23 +63,88 @@ The three TSV files under `dataset/synthetic_snapshots/` contain 103,531 posts f
 
 ## Installation
 
-The reference experiments were run on Windows with Python 3.14.6, PyTorch 2.11.0+cu128 (CUDA 12.8) and an NVIDIA GeForce RTX 5060 Laptop GPU. Other key recorded versions are Transformers 5.23.0, NumPy 2.5.5, SciPy 1.18.1, Pandas 3.1.1, NetworkX 3.7 and Matplotlib 3.11.2.
+The reference experiments were run on Windows with Python 3.14.6 (standard CPython), PyTorch 2.11.0+cu128 (CUDA 12.8) and an NVIDIA GeForce RTX 5060 Laptop GPU. The shared `requirements.txt` pins the direct libraries and the encoder ecosystem to the recorded versions: Transformers 5.23.0, NumPy 2.5.5, SciPy 1.18.1, Pandas 3.1.1, NetworkX 3.7, Matplotlib 3.11.2 and their listed companion packages. Remaining transitive and platform-specific dependencies are resolved by pip; this is not a complete cross-platform lockfile. Record the resolved environment for each installation. The same requirements and experiment code are used for both backends.
 
-Clone the repository and work from its root directory. Use the refactored revision of the project (the `cleaning-structure` branch while its pull request is open, or the merged revision afterwards). For Windows PowerShell (including the VS Code integrated terminal):
+### Option A — Native Python (Windows PowerShell)
+
+Install standard 64-bit CPython 3.14.6 first. Clone the refactored branch while the pull request is open; after merging, omit `--branch cleaning-structure`. Work from the repository root.
 
 ```powershell
-git clone https://github.com/MarcoLillx/GraphSAGETemporalLinkPrediction.git
+git clone --branch cleaning-structure https://github.com/MarcoLillx/GraphSAGETemporalLinkPrediction.git
 cd GraphSAGETemporalLinkPrediction
-python -m venv .venv
+py -3.14 -m venv .venv
 .\.venv\Scripts\Activate.ps1
+python --version
+```
+
+Install **one** of the following PyTorch builds. For an NVIDIA GPU and compatible driver (recommended for the full experiments):
+
+```powershell
+python -m pip install torch==2.11.0+cu128 --index-url https://download.pytorch.org/whl/cu128
+```
+
+Alternatively, for CPU-only Windows/Linux x86-64:
+
+```powershell
+python -m pip install torch==2.11.0+cpu --index-url https://download.pytorch.org/whl/cpu
+```
+
+Then install the shared dependencies and check the environment:
+
+```powershell
 python -m pip install -r requirements.txt
 python -m pip check
 python -c "import torch; print(torch.__version__); print('CUDA available:', torch.cuda.is_available())"
+New-Item -ItemType Directory -Force reports | Out-Null
+python -m pip freeze | Set-Content -Encoding utf8 reports/environment.txt
 ```
 
-Use a compatible Python/PyTorch installation and NVIDIA driver for CUDA. CPU is supported by the experimental CLIs (`--device cpu`), but exhaustive scoring is computationally expensive. The first encoding run requires access to the pretrained DistilBERT files; `--local-files-only` can be used after the chosen revision is cached.
+For GPU experiments verify that CUDA is available. If it is not, check the installed wheel and NVIDIA driver before running the CUDA commands. CPU execution is supported: replace `--device cuda` with `--device cpu` in the following sections. Exhaustive ranking and embedding extraction can be very expensive on CPU. Linux users can use the same pip commands in a standard CPython 3.14.6 virtual environment (`source .venv/bin/activate`). Do not install the legacy TensorFlow dependencies.
 
-**Environment status:** the exact dependency installation from a clean clone and the replacement of the legacy Docker configuration are pending final validation. The recorded versions above describe the original environment, not a claim that the current requirements file or Docker image has been independently tested on a fresh machine.
+### Option B — Docker (Linux containers)
+
+Docker uses one `Dockerfile` and the same `requirements.txt` as native Python. The base image is `python:3.14.6-slim`; the build argument `TORCH_BACKEND` selects the official CPU or CUDA 12.8 wheel. The image contains the active source code and raw datasets, not `.venv`, embeddings, processed graphs or historical reports. Builds download dependencies and perform `pip check`, import checks, and two lightweight CPU self-tests. Build-time tests do not require a physical GPU.
+
+On Windows, use Docker Desktop with the WSL 2 backend and Linux containers. GPU execution also requires a compatible NVIDIA driver with WSL GPU support. On Linux, configure the NVIDIA Container Toolkit for GPU access. See the [Docker GPU documentation](https://docs.docker.com/desktop/features/gpu/) and the [official PyTorch installation instructions](https://pytorch.org/get-started/previous-versions/). These commands target x86-64 systems; other platforms have not been validated.
+
+From the repository root, build the image for the desired backend (there is no need to build both for normal use):
+
+```powershell
+docker build -t graphsage-temporal:cpu .
+docker build --build-arg TORCH_BACKEND=cu128 -t graphsage-temporal:cuda .
+```
+
+Verify the installed backend. The GPU check performs an actual CUDA computation rather than merely checking the build label:
+
+```powershell
+docker run --rm graphsage-temporal:cpu python -c "import torch; assert torch.version.cuda is None; print(torch.__version__)"
+docker run --rm --gpus all graphsage-temporal:cuda python -c "import torch; assert torch.cuda.is_available(); x=torch.ones(8,device='cuda'); assert x.sum().item()==8; print(torch.__version__,torch.cuda.get_device_name(0))"
+```
+
+For a fresh reproduction, run from a clean clone. Create the output directories on the host before mounting them, so files persist after the container exits. Do not mount historical Windows artifacts into a new Linux run; paths and environment fingerprints can differ.
+
+```powershell
+New-Item -ItemType Directory -Force embeddings,processed,reports | Out-Null
+docker run --rm -it --gpus all --mount "type=bind,source=$($PWD.Path)\embeddings,target=/app/embeddings" --mount "type=bind,source=$($PWD.Path)\processed,target=/app/processed" --mount "type=bind,source=$($PWD.Path)\reports,target=/app/reports" --mount "type=volume,source=graphsage-hf-cache,target=/hf-cache" graphsage-temporal:cuda
+```
+
+For CPU, remove `--gpus all` and replace the image name with `graphsage-temporal:cpu`. Inside the container, the working directory is `/app`. Run the Python commands in the following sections exactly as documented (using `--device cpu` for the CPU image). The commands in the experiment sections are also valid in the Linux shell. The host-mounted output folders are shared by successive containers from this checkout; keep them separate for independent experiments. The named Hugging Face cache volume persists model downloads. Exit the shell with `exit`; the container is removed but the mounted files remain. Rebuild the image when source or dependency versions change, not when experimental hyperparameters change.
+
+For a lightweight clean-clone acceptance check, run inside the selected container:
+
+```bash
+python -m pip check
+python -m pip freeze > reports/environment.txt
+python -m graphsage.snapshot_batch --self-test
+python -m graphsage.synthetic_transfer --self-test
+python bert_encoding_temporal.py --validate-only
+python prepare_synthetic_features.py --audit-only
+python bert_encoding_temporal.py --encoder-check --device cuda
+```
+
+Use `--device cpu` for the CPU image. The encoder check downloads the selected pretrained model if not already cached and records its identity in the terminal without generating dataset embeddings. The first actual encoding run also requires model access; `--local-files-only` is available after the required revision is cached. These checks establish dependency, input and encoder readiness, not full experimental reproduction. Complete sections 1–7 for the full run and compare the resulting measurements with the reference results below.
+
+**Validation status:** the reference package versions and the official CPU/CUDA wheel availability have been checked. The container configuration has not yet been built and executed in the project environment, and full clean-clone experiments have not yet been rerun. Pinning package versions does not guarantee bitwise agreement across different operating systems, devices or upstream encoder revisions.
 
 ## Reproduce the experiments
 
@@ -320,7 +386,7 @@ Each new run records input, output and source fingerprints where applicable. The
 
 The Git tag `experimental-reference-v1` preserves the implementation used for the reported experiments (commit `2a47bb7`). It does **not** contain the ignored historical outputs. The subsequent refactoring passed 12 module self-tests and six historical artifact checks, including all 16 generation stages. A separate local comparison passed 44 checks: 35 of 38 file comparisons were byte-identical, the other three matched by content within the specified tolerance, and six manifest checks passed. The largest observed absolute floating-point difference in the permutation CSVs was approximately 1.43e-6 (absolute tolerance 1e-5, relative tolerance 1e-6).
 
-The additional configurability update passed CPU self-tests, a default 40-epoch equality test on a small graph, and small-graph training, ranking, transfer and control-generation tests with a non-default architecture and seed. Encoder-manifest inheritance was tested using simulated encoder outputs, not a fresh DistilBERT download. These checks and the earlier regression checks demonstrate consistency of the tested paths and compared artifacts. They do not establish bitwise equality after fresh embedding extraction, training and exhaustive scoring. Different model revisions, library versions, hardware and floating-point reduction order can affect results, especially near Top-K boundaries. End-to-end clean-clone execution and the container environment still require final validation.
+The additional configurability update passed CPU self-tests, a default 40-epoch equality test on a small graph, and small-graph training, ranking, transfer and control-generation tests with a non-default architecture and seed. Encoder-manifest inheritance was tested using simulated encoder outputs, not a fresh DistilBERT download. These checks and the earlier regression checks demonstrate consistency of the tested paths and compared artifacts. They do not establish bitwise equality after fresh embedding extraction, training and exhaustive scoring. Different model revisions, library versions, hardware and floating-point reduction order can affect results, especially near Top-K boundaries. The proposed container configuration and end-to-end clean-clone execution still require runtime validation. The image records its resolved package environment at `/opt/graphsage-environment.txt`; copy or record that environment with the experimental outputs.
 
 ## Scientific limitations
 
