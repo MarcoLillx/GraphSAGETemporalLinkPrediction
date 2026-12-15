@@ -76,10 +76,10 @@ def load_inputs(args, reference=None):
         require(hashes == tm['training_input_sha256'], 'T5 graph mismatch')
         config = sb.TrainingConfig.from_checkpoint(tm)
         require(tm['stage'] == 5 and tm['protocol'] == sb.PROTOCOL
-                and tm['model_config'] == sb.CONFIG and tm['model_type'] == 'graphsage'
+                and tm['model_config'] == config.model_config() and tm['model_type'] == 'graphsage'
                 and tm['next_snapshot_read'] is False and tm['training_snapshot'] == sb.SNAPSHOTS[4]
                 and tm['evaluation_transition'] == sb.ALL_TRANSITIONS[4]
-                and tm['optimizer'] == 'AdamW' and tm['negative_ratio'] == 1
+                and tm['optimizer'] == 'AdamW' and tm['negative_ratio'] == config.negative_ratio
                 and tm['optimizer_updates'] == config.epochs
                 and (tm['training_nodes'], tm['training_edges']) == (real.num_nodes, real.num_edges),
                 'T5 metadata mismatch')

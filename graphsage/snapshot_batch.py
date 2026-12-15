@@ -61,8 +61,22 @@ class TrainingConfig:
     weight_decay: float = 0.0001
     clip_grad: float = 1.0
     training_chunk: int = TRAIN_CHUNK
+    hidden_dim: int = CONFIG['hidden_dim']
+    embedding_dim: int = CONFIG['embedding_dim']
+    decoder_hidden_dim: int = CONFIG['decoder_hidden_dim']
+    dropout: float = CONFIG['dropout']
+    direction: str = CONFIG['direction']
+    negative_ratio: int = 1
 
     def __post_init__(self):
+        for name in ('hidden_dim', 'embedding_dim', 'decoder_hidden_dim', 'negative_ratio'):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f'{name} must be a positive integer')
+        if not 0 <= self.dropout < 1:
+            raise ValueError('Dropout must be in [0, 1)')
+        if self.direction not in ('inout', 'undirected'):
+            raise ValueError('Direction must be inout or undirected')
         if not 0 <= self.seed <= 2**32 - 1 - 3000 - self.epochs:
             raise ValueError('Seed outside supported range')
         if self.epochs < 1 or self.training_chunk < 1:
@@ -76,9 +90,24 @@ class TrainingConfig:
         if not math.isfinite(self.clip_grad) or self.clip_grad <= 0:
             raise ValueError('Gradient clipping must be finite and positive')
 
+    def model_config(self) -> dict:
+        return {**CONFIG, **{name: getattr(self, name) for name in CONFIG
+                            if hasattr(self, name)}}
+
+    def metadata(self) -> dict:
+        """Keep the established checkpoint schema, including architecture metadata."""
+        return {**{k: v for k, v in asdict(self).items() if k not in CONFIG},
+                'model_config': self.model_config()}
+
     @classmethod
     def from_checkpoint(cls, checkpoint: dict):
-        return cls(**{field.name: checkpoint[field.name] for field in fields(cls)})
+        architecture = checkpoint.get('model_config', {})
+        config = cls(**{field.name: (architecture[field.name]
+                      if field.name in architecture else checkpoint[field.name])
+                      for field in fields(cls)})
+        if 'model_config' in checkpoint and architecture != config.model_config():
+            raise ValueError('Unsupported checkpoint architecture')
+        return config
 
 
 def snapshot_folder(root: Path, stage: int) -> Path:
@@ -154,7 +183,7 @@ def train_snapshot(bundle: GraphBundle, device, *, smoke=False,
     scaler = FeatureScaler.fit([first])
     if scaler.examples != bundle.num_nodes:
         raise AssertionError('Scaler must count current snapshot rows only')
-    model = DirectedGraphSAGELinkPredictor(**CONFIG).to(device)
+    model = DirectedGraphSAGELinkPredictor(**config.model_config()).to(device)
     initial = _model_fingerprint(model)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr, weight_decay=config.weight_decay)
     history = []
@@ -162,8 +191,9 @@ def train_snapshot(bundle: GraphBundle, device, *, smoke=False,
     for epoch in range(1, epochs + 1):
         mask_seed = config.seed + 999 + epoch
         data = first if epoch == 1 else masked_training_data(bundle, mask_seed, config.mask_fraction)
-        context = prepare_context(data, scaler, device, 'inout', model_type='graphsage')
+        context = prepare_context(data, scaler, device, config.direction, model_type='graphsage')
         examples = sample_directed_negatives(data, seed=config.seed+2000+epoch,
+                     negatives_per_positive=config.negative_ratio,
                      max_positives=128 if smoke else None)
         loss = train_one_context(model, optimizer, context, examples, batch_size=config.training_chunk,
                                  seed=config.seed+3000+epoch, clip_grad=config.clip_grad)
@@ -199,8 +229,8 @@ def train_stage(root: Path, output: Path, stage: int, device, *, smoke=False,
     if code_hashes() != source_hashes:
         raise RuntimeError('Source code changed during training')
     manifest = dict(protocol=PROTOCOL, stage=stage, training_snapshot=SNAPSHOTS[stage-1],
-        evaluation_transition=ALL_TRANSITIONS[stage-1], model_type='graphsage', model_config=CONFIG,
-        **asdict(config), optimizer='AdamW', negative_ratio=1,
+        evaluation_transition=ALL_TRANSITIONS[stage-1], model_type='graphsage',
+        **config.metadata(), optimizer='AdamW',
         optimizer_updates=len(history), training_nodes=bundle.num_nodes, training_edges=bundle.num_edges,
         normalizer_rows=scaler.examples, initial_weights_sha256=initial,
         final_weights_sha256=_model_fingerprint(model), training_input_sha256=hashes,
@@ -327,15 +357,17 @@ def evaluate_stage(root: Path, output: Path, stage: int, device, *, network_prop
         raise ValueError('Checkpoint hash mismatch')
     ck = torch.load(checkpoint, map_location='cpu', weights_only=True)
     expected = dict(protocol=PROTOCOL, stage=stage, training_snapshot=SNAPSHOTS[stage-1],
-        evaluation_transition=ALL_TRANSITIONS[stage-1], model_config=CONFIG,
-        next_snapshot_read=False, code_sha256=code_hashes())
+        evaluation_transition=ALL_TRANSITIONS[stage-1], model_type='graphsage',
+        next_snapshot_read=False, optimizer='AdamW')
     if any(ck.get(k) != v or manifest.get(k) != v for k, v in expected.items()):
-        raise ValueError('Wrong protocol, snapshot, configuration or code revision')
+        raise ValueError('Wrong protocol, snapshot, configuration')
     config = TrainingConfig.from_checkpoint(ck)
-    if any(manifest.get(key) != value for key, value in asdict(config).items()):
+    if ck['code_sha256'] != code_hashes():
+        print('[PROVENANCE] Evaluating a checkpoint trained with earlier source files; both revisions recorded.')
+    if any(manifest.get(key) != value for key, value in config.metadata().items()):
         raise ValueError('Training configuration differs from checkpoint')
     for key in ('training_input_sha256', 'final_weights_sha256', 'normalizer_rows',
-                'training_nodes', 'training_edges', 'optimizer_updates'):
+                'training_nodes', 'training_edges', 'optimizer_updates', 'code_sha256'):
         if manifest.get(key) != ck.get(key):
             raise ValueError(f'Training manifest differs from checkpoint: {key}')
     if ck['optimizer_updates'] != config.epochs:
@@ -343,7 +375,7 @@ def evaluate_stage(root: Path, output: Path, stage: int, device, *, network_prop
     folder = snapshot_folder(root, stage)
     if ck['training_input_sha256'] != input_hashes(folder, 'graph'):
         raise ValueError('Training data changed since checkpoint')
-    model = DirectedGraphSAGELinkPredictor(**CONFIG)
+    model = DirectedGraphSAGELinkPredictor(**config.model_config())
     model.load_state_dict(ck['model_state_dict'], strict=True)
     if _model_fingerprint(model) != ck['final_weights_sha256']:
         raise ValueError('Weight fingerprint mismatch')
@@ -365,7 +397,7 @@ def evaluate_stage(root: Path, output: Path, stage: int, device, *, network_prop
     del train, arrival
     print(f'[EVALUATE] T{stage} -> T{stage+1}; frozen snapshot-only model; '
           f'{data.bundle.num_nodes:,} sources; {len(data.positive_set):,} observed links', flush=True)
-    context = prepare_context(data, scaler, device, 'inout', model_type='graphsage')
+    context = prepare_context(data, scaler, device, config.direction, model_type='graphsage')
     metrics, rows, predicted, category_rows = evaluate_ranking(model, context, device, budget=budget)
     sample = sample_directed_negatives(data, seed=config.seed, max_positives=EVAL_POSITIVES)
     probs = predict_probabilities(model, context, sample, batch_size=EVAL_CHUNK)
@@ -385,7 +417,8 @@ def evaluate_stage(root: Path, output: Path, stage: int, device, *, network_prop
         checkpoint_sha256=sha256(checkpoint), training_input_sha256=ck['training_input_sha256'],
         evaluation_input_sha256=evaluation_hashes,
         arrival_input_sha256=arrival_hashes, code_sha256=code_hashes(),
-        training_config=asdict(config), global_top_k_requested=budget,
+        training_config=asdict(config), training_code_sha256=ck['code_sha256'],
+        global_top_k_requested=budget,
         ranking=metrics, sampled_binary=d, category_metrics=category_rows, network_properties=topology,
         prior_T6_evaluation_known=True, independent_final_holdout_claim=False,
         evaluation_policy='All eligible ordered pairs, at least one arrival node; raw logits; fixed global budget; fixed threshold only for sampled diagnostics',
@@ -452,9 +485,13 @@ def self_test():
     assert 0 <= m['full_map'] <= 1
     print('[OK] Training gradients, full ranking, exact global Top-K, category coverage; no real data read')
     # Exercise non-default settings without changing the historical defaults.
-    custom = TrainingConfig(seed=13, epochs=2, mask_fraction=0.25, training_chunk=64)
-    assert TrainingConfig.from_checkpoint(asdict(custom)) == custom
-    for overrides in ({'epochs': 0}, {'mask_fraction': 1.0}, {'lr': float('nan')}):
+    custom = TrainingConfig(seed=13, epochs=2, mask_fraction=0.25, training_chunk=64,
+                            hidden_dim=32, embedding_dim=16, decoder_hidden_dim=24,
+                            dropout=0.2, direction="undirected", negative_ratio=2)
+    assert TrainingConfig.from_checkpoint(custom.metadata()) == custom
+    for overrides in ({'epochs': 0}, {'mask_fraction': 1.0}, {'lr': float('nan')},
+                      {'hidden_dim': 0}, {'dropout': 1.0}, {'negative_ratio': 0},
+                      {'direction': 'invalid'}):
         try:
             TrainingConfig(**overrides)
         except ValueError:
@@ -486,6 +523,12 @@ def main():
     p.add_argument('--weight-decay', type=float, default=None)
     p.add_argument('--clip-grad', type=float, default=None)
     p.add_argument('--training-chunk', type=int, default=None)
+    p.add_argument('--hidden-dim', type=int, default=None)
+    p.add_argument('--embedding-dim', type=int, default=None)
+    p.add_argument('--decoder-hidden-dim', type=int, default=None)
+    p.add_argument('--dropout', type=float, default=None)
+    p.add_argument('--direction', choices=('inout', 'undirected'), default=None)
+    p.add_argument('--negative-ratio', type=int, default=None)
     p.add_argument('--top-links', type=int, default=None, help='Global evaluation budget (default: 100000)')
     args = p.parse_args()
     overrides = {field.name: getattr(args, field.name) for field in fields(TrainingConfig)

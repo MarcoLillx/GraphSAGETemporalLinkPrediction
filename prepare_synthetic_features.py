@@ -264,9 +264,9 @@ def main() -> None:
     parser.add_argument('--dataset-dir', type=Path, default=ROOT / 'dataset' / 'synthetic_snapshots')
     parser.add_argument('--output-dir', type=Path, default=ROOT / 'embeddings' / 'synthetic_snapshots')
     parser.add_argument('--device', choices=('cuda', 'cpu', 'auto'), default='auto')
-    parser.add_argument('--model-name', default=MODEL_NAME)
+    parser.add_argument('--model-name', default=None)
     parser.add_argument('--revision', default=None, help='Optional Hub branch, tag or commit')
-    parser.add_argument('--max-length', type=int, default=MAX_LENGTH)
+    parser.add_argument('--max-length', type=int, default=None)
     parser.add_argument(
         '--real-encoder-manifest', type=Path,
         help='Optional real embedding manifest for encoder compatibility checks',
@@ -280,7 +280,7 @@ def main() -> None:
         return
     if args.batch_size < 1 or args.save_every < 1:
         parser.error('Positive batch and block sizes required')
-    if not 1 <= args.max_length <= MAX_LENGTH:
+    if args.max_length is not None and not 1 <= args.max_length <= MAX_LENGTH:
         parser.error('Invalid maximum sequence length')
 
     batches, sources, users = read_inputs(args.dataset_dir)
@@ -297,20 +297,29 @@ def main() -> None:
     if args.smoke or args.encode:
         import bert_encoding_temporal as helper
 
-        tokenizer, model, device = helper.load_encoder(
-            args.model_name, args.device, revision=args.revision,
-            local_files_only=args.local_files_only,
-        )
-        identity = encoder_identity(
-            tokenizer, model, device, helper, args.model_name, args.revision, args.max_length
-        )
         real_manifest_hash = None
         real_revision_verified = False
+        real_identity = None
         if args.real_encoder_manifest is not None:
             real_manifest_hash = sha(args.real_encoder_manifest)
             real_identity = helper.read_encoder_identity(args.real_encoder_manifest)
             if sha(args.real_encoder_manifest) != real_manifest_hash:
                 raise ValueError('Real encoder manifest changed while being read')
+        # Inherit the resolved model and sequence length unless explicitly overridden.
+        model_name = args.model_name or (real_identity['model'] if real_identity else MODEL_NAME)
+        revision = args.revision
+        if revision is None and real_identity and model_name == real_identity['model']:
+            revision = real_identity.get('resolved_revision')
+        args.max_length = (args.max_length if args.max_length is not None else
+                           real_identity['max_length'] if real_identity else MAX_LENGTH)
+        tokenizer, model, device = helper.load_encoder(
+            model_name, args.device, revision=revision,
+            local_files_only=args.local_files_only,
+        )
+        identity = encoder_identity(
+            tokenizer, model, device, helper, model_name, revision, args.max_length
+        )
+        if real_identity is not None:
             helper.check_encoder_compatibility(identity, real_identity)
             real_revision_verified = (
                 identity['resolved_revision'] is not None

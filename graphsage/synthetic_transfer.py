@@ -10,7 +10,7 @@ import csv
 import json
 import math
 import platform
-from dataclasses import asdict, fields
+from dataclasses import fields
 import tempfile
 from pathlib import Path
 
@@ -117,8 +117,7 @@ def verify_features(folder, raw_root, *, real_encoder_manifest=None):
 def config(training: sb.TrainingConfig = sb.TrainingConfig()):
     return dict(protocol=PROTOCOL, training_protocol=TRAINING_PROTOCOL,
                 training_snapshot=SNAPSHOT, model_type="graphsage",
-                model_config=dict(sb.CONFIG), **asdict(training), optimizer="AdamW",
-                negative_ratio=1, evaluation_performed=False, synthetic_data_read=False,
+                **training.metadata(), optimizer="AdamW", evaluation_performed=False, synthetic_data_read=False,
                 generated_edges_used=False, prior_T6_evaluation_known=True,
                 intended_use="common frozen starting model for both synthetic generation scenarios")
 
@@ -135,7 +134,8 @@ def validate_history(history, n, edges, epochs, *, training=None, smoke=False):
         require(r["context_edges"] >= 0 and r["masked_positive_edges"] > 0
                 and r["context_edges"] + r["masked_positive_edges"] == edges, "Edge partition mismatch")
         expected = min(128, r["masked_positive_edges"]) if smoke else r["masked_positive_edges"]
-        require(r["sampled_positives"] == r["sampled_negatives"] == expected, "Training label balance mismatch")
+        require(r["sampled_positives"] == expected
+                and r["sampled_negatives"] == expected * training.negative_ratio, "Training label balance mismatch")
         require(math.isfinite(r["training_loss"]) and r["training_loss"] >= 0, "Invalid training loss")
 
 
@@ -205,7 +205,7 @@ def verify_saved(out, expected, epochs=None):
         epochs,
         training=training
     )
-    model = DirectedGraphSAGELinkPredictor(**sb.CONFIG)
+    model = DirectedGraphSAGELinkPredictor(**training.model_config())
     model.load_state_dict(ck["model_state_dict"], strict=True)
     require(_model_fingerprint(model) == manifest["final_weights_sha256"] != manifest["initial_weights_sha256"],
             "Saved weight fingerprint mismatch")
@@ -279,7 +279,9 @@ def self_test():
                          dtype=torch.long).t().contiguous()
     bundle = GraphBundle(ids, {s:i for i, s in enumerate(ids)}, x, edges,
                          torch.zeros(n, dtype=torch.bool), Path("."), "graph")
-    training = sb.TrainingConfig(seed=123, epochs=1, mask_fraction=0.3)
+    training = sb.TrainingConfig(seed=123, epochs=1, mask_fraction=0.3,
+                                 hidden_dim=32, embedding_dim=16, decoder_hidden_dim=24,
+                                 dropout=0.2, direction="undirected", negative_ratio=2)
     model, scaler, initial, history = sb.train_snapshot(bundle, torch.device("cpu"), config=training)
     require(history[0]["sampled_positives"] > 128, "Full one-epoch training was unexpectedly capped")
     validate_history(history, n, bundle.num_edges, 1, training=training)

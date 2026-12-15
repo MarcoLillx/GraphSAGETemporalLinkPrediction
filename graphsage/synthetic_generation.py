@@ -122,11 +122,11 @@ def encode(model, scaler, real_x, syn_x, context, device):
     neighborhoods = build_mean_neighborhoods(
         torch.from_numpy(np.ascontiguousarray(context.T)),
         len(x),
-        direction='inout',
+        direction=model.encoder.direction,
         device=device
     )
     z = model.encode(x, neighborhoods)
-    require(z.shape == (len(x), 128) and torch.isfinite(z).all().item(), 'Invalid encoded nodes')
+    require(z.shape == (len(x), model.encoder.output_dim) and torch.isfinite(z).all().item(), 'Invalid encoded nodes')
     return z
 
 
