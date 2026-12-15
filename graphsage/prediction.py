@@ -46,6 +46,8 @@ class DirectedMLPDecoder(nn.Module):
                 raise ValueError("pairs contiene indici fuori intervallo")
         src = embeddings[pairs[:, 0]]
         dst = embeddings[pairs[:, 1]]
+        # Endpoint order preserves direction; the last two blocks capture
+        # absolute differences and element-wise interactions.
         parts = [src, dst, (src - dst).abs(), src * dst]
         if self.use_target_popularity:
             if target_popularity is None:

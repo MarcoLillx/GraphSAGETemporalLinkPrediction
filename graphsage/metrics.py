@@ -1,16 +1,12 @@
-"""Metriche per directed temporal link prediction, adattate da metrics.py (TF1).
+"""Metrics for directed temporal link prediction, adapted from the TF1 GraphSAGE code.
 
-AVVERTENZA METODOLOGICA:
-  ROC-AUC, average precision (AP), precision/recall/F1 e sampled MAP calcolati
-  su negativi campionati NON stimano automaticamente le prestazioni sull'intero
-  spazio dei candidati. La MAP completa per sorgente richiede il ranking di
-  TUTTI i destinatari eleggibili: disponibile con --rank-validation --max-sources 0.
+Sampled ROC-AUC, AP, precision, recall and F1 are diagnostic measures, not
+estimates of candidate-complete population ranking. Full source-wise MAP
+requires ranking all eligible destinations (--rank-validation --max-sources 0).
+Sampled MAP averages AP over sources with both positive and negative samples.
+Global binary AP is distinct from source-wise MAP.
 
-Qui AP e' l'average precision GLOBALE della classificazione binaria.
-La sampled MAP e' la media delle AP per sorgenti con almeno un positivo E
-un negativo nel campione; si riportano anche il numero di sorgenti coperte.
-
-Eseguire: python -m graphsage.metrics --self-test
+Run python -m graphsage.metrics --self-test for data-free checks.
 """
 
 from __future__ import annotations
@@ -179,6 +175,7 @@ def _self_test() -> None:
 
 def _eligible_targets(source: int, new_mask: np.ndarray,
                       new_targets: np.ndarray, all_targets: np.ndarray) -> np.ndarray:
+    """Enumerate admissible destinations without self-loops or historical edges."""
     if new_mask[source]:
         return all_targets[all_targets != source]
     return new_targets
@@ -239,6 +236,7 @@ def _category_label(source: int, target: int, mask: np.ndarray) -> str:
 
 
 def _source_positive_index(positive_pairs) -> dict[int, set[int]]:
+    """Index observed positive destinations by source for ranking evaluation."""
     result: dict[int,set[int]] = {}
     for a,b in positive_pairs.tolist():
         result.setdefault(int(a), set()).add(int(b))
@@ -705,10 +703,10 @@ def _validation_ranking(args) -> None:
     print('[COMPLETATO] Ranking VALIDATION e esempi predetti generati; test finale NON LETTO')
 
 
-# --- Audit indipendente del ranking per CATEGORIA (solo validation). ---
-# Non modifica il ranking gia' calcolato: un nuovo esperimento con output
-# separati. Usa tutti i destinatari eleggibili per ciascuna sorgente selezionata,
-# ma non legge MAI la transizione finale riservata al test.
+# --- Independent category-specific ranking audit (validation only). ---
+# This does not change the existing ranking: it is a separate experiment
+# with separate outputs and all eligible destinations per selected source,
+# without reading the final held-out transition.
 
 _DIAG_CATEGORIES = ('old->new', 'new->old', 'new->new')
 _DIAG_MODELS = ('graphsage', 'features_only', 'random', 'target_popularity')
@@ -722,7 +720,7 @@ def _category_targets(source: int, mask: np.ndarray,
 
 
 def _expected_random_ap(n: int, m: int) -> float | None:
-    """E[AP] per una permutazione uniforme di m positivi tra n candidati."""
+    """Expected AP for a uniform permutation of m positives among n candidates."""
     if not 0 <= m <= n or n < 1:
         raise ValueError('Positivi/candidati non validi per l\'aspettativa casuale')
     if m == 0:
@@ -735,12 +733,12 @@ def _expected_random_ap(n: int, m: int) -> float | None:
 
 def _category_ranking_summary(targets: np.ndarray, order: np.ndarray,
                               positives: set[int], ks: tuple[int, ...]) -> dict:
-    """AP esatta per singola categoria, P@K e R@K. Source senza positivi: AP=N/A."""
+    """Exact category AP, P@K and R@K; AP is undefined for sources without positives."""
     n = len(targets)
     m = len(positives)
     if order.ndim != 1 or len(order) != n:
         raise ValueError('Ranking categoria non allineato')
-    # I target sono in ordine crescente, con IDs univoci per costruzione.
+    # Targets are in ascending order, with unique IDs by construction.
     positive_array = np.fromiter(positives, dtype=np.int64, count=m)
     if m and not bool(np.isin(positive_array, targets).all()):
         raise ValueError('Label positive fuori dalla categoria dei candidati')
@@ -795,7 +793,7 @@ def _score_all_targets(net, embeddings, source: int, targets: np.ndarray,
 def _diagnostic_per_source(data, sources: np.ndarray, *, ks: tuple[int,...],
                            seed: int, checkpoints: dict, device,
                            batch_size: int, output_folder) -> list[dict]:
-    """Ranking esatto per categoria, due modelli e due baseline con stesso seed."""
+    """Exact category ranking for two models and two baselines with a common seed."""
     import torch
     from pathlib import Path
     from .aggregators import build_mean_neighborhoods
@@ -979,7 +977,7 @@ def _score_distribution_audit(data, checkpoints: dict, *, device, samples: int,
                           'whole eligible category; seed independent of labels',
                           'count':len(pairs),'positives_in_sample':int(observed.sum()),
                           'sampled_positive_rate':float(np.mean(observed)),**_quantiles(values)})
-            # Esempi: 4 positivi e 4 non osservati a punteggio piu' alto nel campione.
+            # Examples: four positives and four highest-scoring unobserved sample pairs.
             for label in (True,False):
                 eligible=np.flatnonzero(observed==label)
                 selected=eligible[np.argsort(-values[eligible],kind='stable')[:4]]
@@ -1004,7 +1002,7 @@ def _score_distribution_audit(data, checkpoints: dict, *, device, samples: int,
 
 
 def _prior_global_top_audit(args, checkpoints: dict, data, folder, output_folder):
-    """Rilegge il ranking PRECEDENTE soltanto se hash input/checkpoint coincidono."""
+    """Reuse previous ranking outputs only when input and checkpoint hashes match."""
     import csv
     import json
     from .utils import sha256,write_csv

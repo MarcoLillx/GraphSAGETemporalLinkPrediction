@@ -41,6 +41,7 @@ class MeanNeighborhoods:
     undirected: Tensor | None = None
 
     def aggregate(self, features: Tensor) -> tuple[Tensor, ...]:
+        """Return the mean neighbor features in the configured edge directions."""
         if features.ndim != 2 or features.shape[0] != self.num_nodes:
             raise ValueError("Shape feature incompatible con l'adiacenza")
         if self.direction == "inout":
@@ -166,6 +167,7 @@ class MeanAggregator(nn.Module):
         nn.init.zeros_(self.linear.bias)
 
     def forward(self, features: Tensor, neighborhoods: MeanNeighborhoods) -> Tensor:
+        """Apply dropout, concatenate self and neighbor means, then project and normalize."""
         if neighborhoods.direction != self.direction:
             raise ValueError("Modalita' dell'aggregatore diversa da quella del grafo")
         features = self.dropout(features)

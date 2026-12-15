@@ -33,6 +33,7 @@ CHECKPOINT = "graphsage_synthetic_transfer.pt"
 
 
 def read_json(path):
+    """Read UTF-8 JSON, accepting a byte-order mark."""
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
@@ -153,7 +154,7 @@ def payload(model, scaler, initial, history, n, edges, real_hashes, code_hashes,
                 code_sha256=code_hashes,
                 environment=dict(python=platform.python_version(), torch=str(torch.__version__),
                                  numpy=np.__version__, device=str(next(model.parameters()).device)))
-    return meta, dict(**meta, model_state_dict={k: v.detach().cpu() for k,v in model.state_dict().items()},
+    return meta, dict(**meta, model_state_dict={k: v.detach().cpu() for k, v in model.state_dict().items()},
                       normalizer_mean=scaler.mean, normalizer_std=scaler.std)
 
 
@@ -177,26 +178,33 @@ def write_training(out, meta, ck, history):
 
 def read_history(path):
     with path.open(encoding="utf-8-sig", newline="") as f:
-        return [{k: float(v) if k == "training_loss" else int(v) for k,v in r.items()}
+        return [{k: float(v) if k == "training_loss" else int(v) for k, v in r.items()}
                 for r in csv.DictReader(f)]
 
 
 def verify_saved(out, expected, epochs=None):
+    """Validate a checkpoint and its associated metadata and history."""
     manifest = read_json(out / "training_manifest.json")
     training = sb.TrainingConfig.from_checkpoint(manifest)
     require(epochs is None or epochs == training.epochs, "Unexpected training budget")
     epochs = training.epochs
-    require(all(manifest.get(k) == v for k,v in config(training).items()),
+    require(all(manifest.get(k) == v for k, v in config(training).items()),
             "Unexpected transfer training protocol")
-    require(all(manifest.get(k) == v for k,v in expected.items()), "Unexpected saved training metadata")
+    require(all(manifest.get(k) == v for k, v in expected.items()), "Unexpected saved training metadata")
     require(sha256(out / CHECKPOINT) == manifest["checkpoint_sha256"], "Checkpoint file hash mismatch")
     require(sha256(out / "history.csv") == manifest["history_sha256"], "History hash mismatch")
     ck = torch.load(out / CHECKPOINT, map_location="cpu", weights_only=True)
-    require(all(ck.get(k) == v for k,v in manifest.items() if k not in ("checkpoint_sha256", "history_sha256")),
+    require(all(ck.get(k) == v for k, v in manifest.items() if k not in ("checkpoint_sha256", "history_sha256")),
             "Checkpoint metadata and manifest disagree")
     require(ck["optimizer_updates"] == epochs and ck["normalizer_rows"] == ck["training_nodes"],
             "Unexpected update or normalization count")
-    validate_history(read_history(out / "history.csv"), ck["training_nodes"], ck["training_edges"], epochs, training=training)
+    validate_history(
+        read_history(out / "history.csv"),
+        ck["training_nodes"],
+        ck["training_edges"],
+        epochs,
+        training=training
+    )
     model = DirectedGraphSAGELinkPredictor(**sb.CONFIG)
     model.load_state_dict(ck["model_state_dict"], strict=True)
     require(_model_fingerprint(model) == manifest["final_weights_sha256"] != manifest["initial_weights_sha256"],
@@ -267,32 +275,32 @@ def self_test():
     n = 40
     ids = [str(i) for i in range(n)]
     x = torch.from_numpy(np.random.default_rng(77).normal(size=(n, 768)).astype(np.float32))
-    edges = torch.tensor([(i, (i+j)%n) for i in range(n) for j in range(1,11)],
+    edges = torch.tensor([(i, (i+j)%n) for i in range(n) for j in range(1, 11)],
                          dtype=torch.long).t().contiguous()
-    bundle = GraphBundle(ids, {s:i for i,s in enumerate(ids)}, x, edges,
-                         torch.zeros(n,dtype=torch.bool), Path("."), "graph")
+    bundle = GraphBundle(ids, {s:i for i, s in enumerate(ids)}, x, edges,
+                         torch.zeros(n, dtype=torch.bool), Path("."), "graph")
     training = sb.TrainingConfig(seed=123, epochs=1, mask_fraction=0.3)
     model, scaler, initial, history = sb.train_snapshot(bundle, torch.device("cpu"), config=training)
     require(history[0]["sampled_positives"] > 128, "Full one-epoch training was unexpectedly capped")
-    validate_history(history,n,bundle.num_edges,1,training=training)
+    validate_history(history, n, bundle.num_edges, 1, training=training)
     _, _, _, smoke_history = sb.train_snapshot(bundle, torch.device("cpu"), smoke=True, config=training)
-    validate_history(smoke_history,n,bundle.num_edges,1,training=training,smoke=True)
+    validate_history(smoke_history, n, bundle.num_edges, 1, training=training, smoke=True)
     require(smoke_history[0]["sampled_positives"] == 128, "Smoke sample cap not respected")
-    meta, ck = payload(model,scaler,initial,history,n,bundle.num_edges,{},verify_code(),training=training)
+    meta, ck = payload(model, scaler, initial, history, n, bundle.num_edges, {}, verify_code(), training=training)
     with tempfile.TemporaryDirectory() as d:
         out = Path(d) / "training"
-        write_training(out,meta,ck,history)
-        verify_saved(out,meta,1)
+        write_training(out, meta, ck, history)
+        verify_saved(out, meta, 1)
         try:
-            write_training(out,meta,ck,history)
+            write_training(out, meta, ck, history)
         except FileExistsError:
             pass
         else:
             raise AssertionError("Overwrite protection failed")
-        with (out / "history.csv").open("a",encoding="utf-8") as f:
+        with (out / "history.csv").open("a", encoding="utf-8") as f:
             f.write("\n")
         try:
-            verify_saved(out,meta,1)
+            verify_saved(out, meta, 1)
         except ValueError as ex:
             if "History hash mismatch" not in str(ex):
                 raise
@@ -306,7 +314,7 @@ def main():
     modes = parser.add_mutually_exclusive_group(required=True)
     for flag in ("self-test", "verify-features", "smoke-test", "train", "verify-checkpoint"):
         modes.add_argument("--"+flag, action="store_true")
-    parser.add_argument("--device", choices=("auto","cpu","cuda"), default="auto")
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--data-root", type=Path, default=DEFAULT_DATA)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--feature-dir", type=Path, default=DEFAULT_FEATURES)
@@ -328,12 +336,12 @@ def main():
     if args.self_test:
         self_test()
     elif args.verify_features:
-        verify_features(args.feature_dir,args.synthetic_data_dir, real_encoder_manifest=args.real_encoder_manifest)
+        verify_features(args.feature_dir, args.synthetic_data_dir, real_encoder_manifest=args.real_encoder_manifest)
     elif args.verify_checkpoint:
         manifest = verify_training(args.data_root, args.output_dir)
         print(f"[CHECKPOINT VERIFIED] T6 input hashes, configuration, weights, scaler and {manifest['epochs']} epochs.")
     else:
-        run_training(args.data_root,args.output_dir,resolve_device(args.device),args.smoke_test,training=training)
+        run_training(args.data_root, args.output_dir, resolve_device(args.device), args.smoke_test, training=training)
 
 
 if __name__ == "__main__":

@@ -1,38 +1,19 @@
-"""Training TEMPORALE e INDUTTIVO di GraphSAGE mean + MLP (PyTorch).
+"""Transition-based directed temporal link prediction using GraphSAGE in PyTorch.
 
-Adattamento (non compatibile con TF1) di supervised_train.py della repo GraphSAGE.
-L'obiettivo NON e' la node classification originale, ma la link prediction
-orientata con nuovi utenti e feature DistilBERT.
+Adapted from the original TF1 trainer; predicts directed edges, not node labels.
+The development split trains on the first three transitions, validates on the
+fourth and reserves T5 -> T6 for the final refit evaluation. Rolling-origin
+experiments are kept separate from snapshot-only training in snapshot_batch.py.
 
-Cronologia fissata PRIMA del training:
-  TRAIN: 2016-2021 -> 2022; 2022 -> 2023; 2023 -> 2024
-  VALID: 2024 -> Jan-Jul 25
-  TEST:  Jan-Jul 25 -> Jul 25, valutato UNA SOLA VOLTA dopo model selection.
+Each transition uses historical adjacency only, with arriving users isolated
+and their arrival-snapshot textual features available. Arrival positives are
+labels, never message-passing edges. Negative sampling excludes those positives.
+First observation of an edge is not its true creation timestamp.
 
-Per ogni transizione, l'encoder vede SOLTANTO il grafo storico (snapshot t),
-con i nuovi nodi isolati e le loro feature testuali dello snapshot t+1.
-I positivi di t+1 sono usati solo come label, non come archi di aggregazione.
-Il negative sampling esclude tutte le label positive dello stesso snapshot.
-
-NON conoscere i timestamp reali degli archi: 'nuovo' = osservato per la prima
-volta nello snapshot, non necessariamente creato in quel periodo.
-
-Per esperimenti esplorativi usare --validation-only: la cartella di test NON viene letta.
-
-Metriche su negativi campionati = valutazione artificiale bilanciata.
-MAP candidate-complete, curve PR su popolazione e metriche topologiche saranno
-implementate in una fase successiva; non interpretarli come risultati finali.
-
-Ablazione GraphSAGE + prior: --model-type graphsage_popularity --rolling-stage 3.
-Il prior e' log1p(in-degree storico del target) calcolato separatamente
-per ogni transizione. Le label di arrivo non vengono usate per calcolarlo.
-
-Esempi:
-  python -m graphsage.supervised_train --self-test
-  python -m graphsage.supervised_train --dry-run
-  python -m graphsage.supervised_train --smoke-test --device cuda
-  python -m graphsage.supervised_train --validation-only --device cuda --epochs 5 --train-max-positives 15000 --validation-max-positives 10000
-  python -m graphsage.supervised_train --device cuda --epochs 20 --patience 5
+Use --validation-only for exploratory training without opening the test split.
+Sampled binary metrics are diagnostic; candidate-complete ranking is in metrics.py.
+The optional destination popularity prior is log1p of historical in-degree.
+Run python -m graphsage.supervised_train --self-test for data-free checks.
 """
 
 from __future__ import annotations
@@ -55,6 +36,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .aggregators import MeanNeighborhoods, build_mean_neighborhoods
+from .utils import sha256
 from .metrics import best_f1_threshold, binary_evaluation
 from .minibatch import SampledPairs, TransitionPairs, load_transition, sample_directed_negatives
 from .models import (DirectedGraphSAGELinkPredictor, FeatureOnlyLinkPredictor,
@@ -316,11 +298,8 @@ def _atomic_csv(path: Path, columns: list[str], rows: list[dict]) -> None:
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    """Use the shared file hash helper for training provenance."""
+    return sha256(path)
 
 
 def _provenance(args: argparse.Namespace, *, model_type: str,
