@@ -1,12 +1,13 @@
 """Read-only comparative analysis of the completed T5/T6 control experiments.
 
-Pinned manifests identify the exact completed experiments, not local source bytes.
+Verify each run against its recorded inputs and stage chains, not historical hashes.
 No model training, scoring, or graph generation. Outputs are published atomically.
 """
 from __future__ import annotations
 import argparse, csv, hashlib, json, math, os, platform, tempfile
 from pathlib import Path
-from itertools import combinations
+from types import SimpleNamespace
+from . import synthetic_control_experiments as control, synthetic_generation as gen, synthetic_transfer as st
 import numpy as np
 import scipy
 from scipy.sparse import csr_matrix
@@ -17,24 +18,8 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 ROOT = Path(__file__).resolve().parents[1]
-SEED, PATH_SOURCES, GROUP, SYN = 42, 32, 3300, 9900
-PINS = {'T6/progressive/scenario_A/S1': '243c3c9b42ed3bf15d3afe89b20ef298f3da14d4f9a5735034d43682152de739',
- 'T6/progressive/scenario_A/S2': '1ce37a37eb27fca9838209d480355629556bb0f3c9721bdb465e84eb7c636dbf',
- 'T6/progressive/scenario_A/S3': '36ff4bf38d3bf930e680d519b31a3ebe0ce3fbae152a769cfbe5425e234fad92',
- 'T6/progressive/scenario_B/S1': '52bcffe7af1c27c5ed91e15923341191bb68bb7f107ad5a0c56ec44627aad11f',
- 'T6/progressive/scenario_B/S2': 'edc24ffd1a6d59fdd3771a27cbf3e1d98ca8cb105439ec8119cbe4f61aef6846',
- 'T6/progressive/scenario_B/S3': '4d69bd22560ea489eac8ec370edacad977cd40695bae6f6dab096c36b02600cb',
- 'T6/single_block/scenario_A/Block': '9ff0c69c4d352a03773a4b2bd62120c8ac87d66b2e35bbaffa493aee6a07a2ef',
- 'T6/single_block/scenario_B/Block': 'd5a48ea06e07de7219c6c468dfa321d8bbc1655f92a7c1c2e1c93a67ad63762b',
- 'T5/progressive/scenario_A/S1': '36a6f7c8fb18054e701a988afc51eb1b29facd35dd5346b7e98fcb5050cac9f0',
- 'T5/progressive/scenario_A/S2': '6055f332cbb35d851253fc12d716bc4befa46c7aceb2041ffa02f9cb079244e0',
- 'T5/progressive/scenario_A/S3': 'ac996f105bf0b2c4003e59e2338447e1e7a351608598174ea721e71f022896d3',
- 'T5/progressive/scenario_B/S1': 'd1396068d68f5492e85241565137fa0dd4685d03ed9d9ca0a66a6b1c30e80e6e',
- 'T5/progressive/scenario_B/S2': 'bd57cecd9e0e9adb851f41a59de6a27614608eb11ecc86ff220b750152ab8e7a',
- 'T5/progressive/scenario_B/S3': '31baa64661d50e88e3255c28eec07ec0b0582ec40c689fe781edb2d858aa86ac',
- 'T5/single_block/scenario_A/Block': 'ebde6642daedccfc5bb8450219ba7c3d768eeae0aaa1d5ba89330c25f5130e9c',
- 'T5/single_block/scenario_B/Block': '4ba55c63a2b77bd6001c71d0ac893f7519e6edda907cc0f83d22dcc6a20ecf0e'}
-MODELS = {'T5': ('Jan-Jul_25', 23512, 704282), 'T6': ('Jul_25', 27002, 820909)}
+SEED, PATH_SOURCES = 42, 32
+MODELS = ('T5', 'T6')
 MODES = ('progressive','single_block')
 CATS = ('previous_synthetic_to_new_synthetic','new_synthetic_to_previous_synthetic',
         'new_synthetic_to_new_synthetic','real_to_new_synthetic','new_synthetic_to_real')
@@ -59,81 +44,78 @@ def keys(p,n):
     return p[:,0].astype(np.int64)*n+p[:,1]
 
 
-def budget(c):
-    den=27002*27001
-    return (2*c*820909+den)//(2*den)
-
-
-def stage_design(n,mode,j,scenario):
-    if mode=='progressive':
-        prev=GROUP*(j-1); new=GROUP
-        counts=[prev*new,new*prev,new*(new-1),n*new,n*new]
-        ks=[budget(c) for c in counts]
-    else:
-        prev=0; new=SYN; counts=[0,0,SYN*(SYN-1),n*SYN,n*SYN]
-        ks=[0,0,110344,3*budget(n*GROUP),3*budget(n*GROUP)]
-    if scenario=='A': counts[3:]=ks[3:]=[0,0]
-    return n+prev,n+prev+new,counts,ks
+def stage_design(n, mode, j, scenario, group, budget_fn):
+    width, logical, spans, ks = control.design(n, mode.replace('_', '-'), j, group, 3, budget_fn)
+    counts = [gen.candidate_count(span) for span in spans]
+    if scenario == 'A':
+        counts[3:] = ks[3:] = [0, 0]
+    return n + width * (logical - 1), n + width * logical, counts, ks
 
 
 def label(model,mode,scenario):
     return f'{model} '+('Prog.' if mode=='progressive' else 'Block')+f' {scenario}'
 
 
-def real_bundle(root,model,prov):
-    snapshot,n,e=MODELS[model]; folder=root/'processed/graphsage_temporal/snapshots'/snapshot
-    for name,h in prov['real_input_sha256'].items(): require(sha(folder/name)==h,f'Real input hash mismatch: {folder/name}')
-    g=read_json(folder/'graph-G.json'); mapping=read_json(folder/'graph-id_map.json')
-    require(g['directed'] and not g['multigraph'] and len(mapping)==len(g['nodes'])==n,'Invalid real bundle')
-    ids=np.empty(n,dtype='U64'); require(sorted(mapping.values())==list(range(n)),'Invalid real node indices')
-    for u,i in mapping.items(): ids[i]=u
-    require(set(ids)=={str(x['id']) for x in g['nodes']},'Real graph IDs differ')
-    p=np.asarray([(mapping[str(a['source'])],mapping[str(a['target'])]) for a in g['links']],dtype=np.int64)
-    require(p.shape==(e,2) and np.all(p[:,0]!=p[:,1]) and len(np.unique(keys(p,n)))==e,'Invalid observed edges')
-    return ids,p
-
-
-def train_verify(root,model,prov):
-    folder=root/'reports'/('snapshot_batch_alignment/stage_05_T5_to_T6/training' if model=='T5' else 'synthetic_transfer/real_T6/training')
-    for f,h in prov['training_files_sha256'].items(): require(sha(folder/f)==h,f'Training artifact mismatch: {folder/f}')
-    t=read_json(folder/'training_manifest.json')
-    require(t['final_weights_sha256']==prov['weights_sha256'] and t['training_input_sha256']==prov['real_input_sha256'],'Training provenance mismatch')
-
-
-def audit(root):
-    root=Path(root); real={}; configs={}; stage_rows=[]; score_rows=[]; manifest_hashes={}
+def audit(root, *, data_root=None, feature_dir=None, synthetic_data_dir=None,
+          t5_training_dir=None, t6_training_dir=None, generation_dir=None, control_dir=None):
+    """Verify input bytes, checkpoints, common density and all 16 stage chains."""
+    root = Path(root)
+    args = SimpleNamespace(
+        data_root=data_root or root/'processed/graphsage_temporal',
+        feature_dir=feature_dir or root/'embeddings/synthetic_snapshots',
+        synthetic_data_dir=synthetic_data_dir or root/'dataset/synthetic_snapshots',
+        t5_training_dir=t5_training_dir or root/'reports/snapshot_batch_alignment/stage_05_T5_to_T6/training',
+        t6_training_dir=t6_training_dir or root/'reports/synthetic_transfer/real_T6/training')
+    generation_dir = generation_dir or root/'reports/synthetic_generation'
+    control_dir = control_dir or root/'reports/synthetic_control_experiments'
+    proxy = SimpleNamespace(**vars(args), training_dir=args.t6_training_dir)
+    reference = gen.load_inputs(proxy)
+    plan, _, _, _, original_expected = reference
+    group = plan['configuration']['new_users_per_snapshot']
+    ref = plan['real_reference']
+    budget_fn = control.density_budget(ref['nodes'], ref['directed_edges'])
+    synthetic_ids = {j: gen.load_syn(args, j)[0] for j in (1, 2, 3)}
+    real={}; configs={}; stage_rows=[]; score_rows=[]; manifest_hashes={}; archive_hashes={}
     for model in MODELS:
-        n,e=MODELS[model][1:]; common=None; original=None
+        args.model = model
+        bundle, _, _, expected_prov, _, _ = control.load_inputs(args, reference=reference)
+        n, e = bundle.num_nodes, bundle.num_edges
+        real[model] = (np.asarray(bundle.node_ids), bundle.edge_index.T.contiguous().numpy())
+        common=None; original=None
         for mode in MODES:
             stages=(1,2,3) if mode=='progressive' else (3,)
             for sc in 'AB':
                 prior=np.empty((0,2),np.int64); previous=None; first=None
                 for j in stages:
                     stage=f'S{j}' if mode=='progressive' else 'Block'; key=f'{model}/{mode}/scenario_{sc}/{stage}'
-                    folder=root/'reports'/('synthetic_generation' if model=='T6' and mode=='progressive' else f'synthetic_control_experiments/{model}/{mode}')/f'scenario_{sc}'/stage
-                    mpath=folder/'manifest.json'; h=sha(mpath); require(h==PINS[key],f'Completed experiment manifest differs: {key}')
+                    folder=(generation_dir if model=='T6' and mode=='progressive' else control_dir/model/mode)/f'scenario_{sc}'/stage
+                    mpath=folder/'manifest.json'; h=sha(mpath)
                     m=read_json(mpath); manifest_hashes[key]=h; prov=m['provenance']; old=model=='T6' and mode=='progressive'
                     if old:
                         require(m['protocol']=='synthetic_dual_scenario_generation_v1','Unexpected original protocol')
                         original=prov if original is None else original; require(original==prov,'Original provenance differs')
+                        expected = {k:v for k,v in original_expected.items() if k != 'code_sha256' and (k != 'selection_plan' or k in prov)}
+                        require({k:v for k,v in prov.items() if k != 'code_sha256'} == expected, 'T6 progressive inputs differ from verified reference')
                     else:
                         require(m['protocol']=='synthetic_control_generation_v1' and m['model']==model and m['mode']==mode.replace('_','-'),'Unexpected control protocol')
                         if common is None:
-                            common=prov; train_verify(root,model,prov); real[model]=real_bundle(root,model,prov)
+                            common=prov
                         require(prov==common,'Control provenance differs within model')
+                        expected = {k:v for k,v in expected_prov.items() if k != 'code_sha256' and (k != 'reference_plan' or k in prov)}
+                        require({k:v for k,v in prov.items() if k != 'code_sha256'} == expected, 'Control inputs differ from verified reference')
                     require(m['scenario']==sc and m['stage']==j and m['weights_frozen'] is True and m['ground_truth_available'] is False,'Stage identity mismatch')
                     require(m['previous_manifest_sha256']==previous,'Broken stage chain')
-                    require(m['real_users']==n and m['real_edges']==e and m['synthetic_users']==GROUP*j,'Population mismatch')
+                    require(m['real_users']==n and m['real_edges']==e and m['synthetic_users']==group*j,'Population mismatch')
                     require(m['context_edges']==e+len(prior),'Context count mismatch')
-                    path=folder/'selected_edges.npz'; require(sha(path)==m['selected_edges_sha256'],'Edge archive hash mismatch')
+                    path=folder/'selected_edges.npz'; require(sha(path)==m['selected_edges_sha256'],'Edge archive hash mismatch'); archive_hashes[path]=m['selected_edges_sha256']
                     with np.load(path,allow_pickle=False) as d:
                         require(set(d.files)=={'node_ids','pairs','logits','category_index'},'Invalid archive fields')
                         ids,p,l,c=[d[k] for k in ('node_ids','pairs','logits','category_index')]
-                    if model not in real: real[model]=real_bundle(root,model,prov)
-                    boundary,N,counts,ks=stage_design(n,mode,j,sc)
-                    expected_ids=np.concatenate([real[model][0],np.asarray([f'synthetic:{i:05d}' for i in range(GROUP*j)])])
+                    boundary,N,counts,ks=stage_design(n,mode,j,sc,group,budget_fn)
+                    expected_ids=np.concatenate([real[model][0],np.asarray(synthetic_ids[j])])
                     require(np.array_equal(ids,expected_ids) and len(set(ids))==N,'Node ID mapping mismatch')
-                    require(p.dtype==np.int64 and p.shape==(sum(ks),2) and l.dtype==np.float32 and l.shape==c.shape==(len(p),) and np.isfinite(l).all(),'Invalid edge arrays')
+                    require(p.dtype==np.int64 and p.shape==(sum(ks),2) and l.dtype==np.float32 and c.dtype==np.int8 and l.shape==c.shape==(len(p),) and np.isfinite(l).all(),'Invalid edge arrays')
+                    require(np.all(c[:-1]<=c[1:]),'Category order mismatch')
                     require(np.all((p>=0)&(p<N)) and np.all(p[:,0]!=p[:,1]) and len(np.unique(keys(p,N)))==len(p),'Invalid edges')
                     u,v=p.T; un=u>=boundary; vn=v>=boundary
                     require(np.all(un|vn),'Non-new endpoints')
@@ -150,9 +132,12 @@ def audit(root):
                         if len(ll):
                             require(float(r['min_logit'])==q['min_logit']==float(ll.min()) and float(r['max_logit'])==q['max_logit']==float(ll.max()),'Logit range mismatch')
                             score_rows.append(dict(model=model,mode=mode,scenario=sc,stage=stage,category=CATS[i],candidates=counts[i],selected=len(ll),min_logit=float(ll.min()),median_logit=float(np.median(ll)),mean_logit=float(ll.astype(float).mean()),max_logit=float(ll.max())))
+                        else:
+                            require(q['min_logit'] is None and q['max_logit'] is None and not r['min_logit'] and not r['max_logit'],'Nonempty logit range for empty category')
                     prior=np.concatenate([prior,p]); require(len(np.unique(keys(prior,N)))==len(prior),'Repeated cumulative edges')
                     syn=prior[np.all(prior>=n,axis=1)]-n; mixed=prior[np.logical_xor(prior[:,0]<n,prior[:,1]<n)]
-                    require(len(syn)==[12258,49040,110344][j-1] and len(mixed)==(2*budget(n*GROUP)*j if sc=='B' else 0),'Cumulative budget mismatch')
+                    cumulative = np.sum([stage_design(n,'progressive',i,sc,group,budget_fn)[3] for i in range(1,j+1)],axis=0)
+                    require(len(syn)==sum(cumulative[:3]) and len(mixed)==sum(cumulative[3:]),'Cumulative budget mismatch')
                     require(m['new_edges']==len(p) and m['cumulative_synthetic_edges']==len(syn) and m['cumulative_mixed_edges']==len(mixed) and m['total_edges']==e+len(prior),'Manifest count mismatch')
                     if sc=='B' and (j==1 or mode=='single_block'):
                         a=configs[(model,mode,'A')]['first']
@@ -160,7 +145,8 @@ def audit(root):
                         if not old: require(m['reused_A_manifest_sha256']==a[2],'Reused A provenance mismatch')
                     elif not old: require(m['reused_A_manifest_sha256'] is None,'Unexpected reuse')
                     if first is None: first=(p[c<3].copy(),l[c<3].copy(),h)
-                    cov=coverage(n,GROUP*j,syn,mixed,real[model][1]); stage_rows.append(dict(model=model,mode=mode,scenario=sc,stage=stage,synthetic_users=GROUP*j,synthetic_edges=len(syn),mixed_edges=len(mixed),total_context_edges=e+len(prior),**cov))
+                    cov=coverage(n,group*j,syn,mixed,real[model][1]); stage_rows.append(dict(model=model,mode=mode,scenario=sc,stage=stage,synthetic_users=group*j,synthetic_edges=len(syn),mixed_edges=len(mixed),total_context_edges=e+len(prior),**cov))
+                    require(sha(mpath)==h,'Manifest changed during audit'); archive_hashes[mpath]=h
                     previous=h; print(f'[AUDIT OK] {key}: {len(syn):,} synthetic; {len(mixed):,} mixed',flush=True)
                 configs[(model,mode,sc)]=dict(syn=syn,mixed=mixed,first=first,coverage=cov)
         if original is not None:
@@ -169,9 +155,10 @@ def audit(root):
             require(original['shared_artifacts']['checkpoint_sha256']==common['training_files_sha256']['graphsage_synthetic_transfer.pt'],'Original checkpoint mismatch')
         if model=='T5': features=common['shared_feature_sha256']
         else: require(features==common['shared_feature_sha256'],'T5/T6 feature provenance differs')
-    require(manifest_hashes==PINS,'Incomplete experiment audit')
+    require(len(manifest_hashes)==16,'Incomplete experiment audit')
+    require(all(sha(path)==digest for path,digest in archive_hashes.items()),'Stage files changed during audit')
     ids5,p5=real['T5']; ids6,p6=real['T6']; require(np.array_equal(ids5,ids6[:len(ids5)]) and np.all(np.isin(keys(p5,len(ids6)),keys(p6,len(ids6)))),'Real snapshots not cumulative')
-    return real,configs,stage_rows,score_rows
+    return real,configs,stage_rows,score_rows,manifest_hashes,plan
 
 
 def coverage(n,s,syn,mixed,real):
@@ -224,13 +211,16 @@ def topology(n,p):
 
 
 def csv_out(path,rows):
-    require(bool(rows),'Empty CSV')
+    if not rows:
+        require(path.name=='score_summary.csv','Empty CSV')
+        path.write_text('model,mode,scenario,stage,category,candidates,selected,min_logit,median_logit,mean_logit,max_logit\n',encoding='utf-8-sig')
+        return
     with path.open('w',encoding='utf-8-sig',newline='') as f:
         w=csv.DictWriter(f,fieldnames=list(rows[0])); w.writeheader(); w.writerows(rows)
 
 
 def analyze(root,out,verified):
-    real,configs,stages,scores=verified; out=Path(out); require(not out.exists(),f'Output already exists: {out}')
+    real,configs,stages,scores,manifest_hashes,plan=verified; SYN=plan['final_expected']['synthetic_users']; out=Path(out); require(not out.exists(),f'Output already exists: {out}')
     out.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.control_analysis_',dir=out.parent) as tmp:
         tmp=Path(tmp); tables=[]; degrees={}; syn_results={}; labels=[]; overlaps=[]; sets={}; mixed_overlap=[]; cache={}
@@ -252,9 +242,9 @@ def analyze(root,out,verified):
         for a in labels:
             for b in labels:
                 c=int(np.intersect1d(sets[a],sets[b],assume_unique=True).size); union=len(sets[a])+len(sets[b])-c
-                overlaps.append(dict(network_1=a,network_2=b,common_edges=c,union_edges=union,jaccard=c/union,shared_fraction_of_first=c/len(sets[a])))
+                overlaps.append(dict(network_1=a,network_2=b,common_edges=c,union_edges=union,jaccard=c/union if union else 1.0,shared_fraction_of_first=c/len(sets[a]) if len(sets[a]) else 0.0))
         for model in MODELS:
-            n=MODELS[model][1]; a=configs[model,'progressive','B']['mixed']; b=configs[model,'single_block','B']['mixed']; c=int(np.intersect1d(keys(a,n+SYN),keys(b,n+SYN),assume_unique=True).size); mixed_overlap.append(dict(model=model,common_edges=c,union_edges=len(a)+len(b)-c,jaccard=c/(len(a)+len(b)-c)))
+            n=len(real[model][0]); a=configs[model,'progressive','B']['mixed']; b=configs[model,'single_block','B']['mixed']; c=int(np.intersect1d(keys(a,n+SYN),keys(b,n+SYN),assume_unique=True).size); mixed_overlap.append(dict(model=model,common_edges=c,union_edges=len(a)+len(b)-c,jaccard=c/(len(a)+len(b)-c) if len(a)+len(b)-c else 1.0))
         cov=[dict(model=m,mode=mode,scenario=sc,**x['coverage']) for (m,mode,sc),x in configs.items()]
         csv_out(tmp/'network_metrics.csv',tables); csv_out(tmp/'stage_coverage.csv',stages); csv_out(tmp/'synthetic_user_coverage.csv',cov); csv_out(tmp/'edge_overlap.csv',overlaps); csv_out(tmp/'mixed_edge_overlap.csv',mixed_overlap); csv_out(tmp/'score_summary.csv',scores)
         dist=[]
@@ -263,7 +253,7 @@ def analyze(root,out,verified):
             dist.extend(dict(network=name,total_degree=int(v),nodes=int(c)) for v,c in zip(vals,cnt))
         csv_out(tmp/'degree_distribution.csv',dist)
         plot_all(tmp,tables,labels,overlaps,cov,degrees)
-        manifest=dict(protocol='synthetic_control_analysis_v1',source_manifests=PINS,analysis_code_sha256=sha(__file__),environment=dict(python=platform.python_version(),numpy=np.__version__,scipy=scipy.__version__,networkx=nx.__version__,matplotlib=matplotlib.__version__),seed=SEED,path_sources=PATH_SOURCES,projection='simple undirected, reciprocal arcs collapsed; clustering includes isolates; Louvain resolution 1, canonical edge insertion order',path_method='mean of uniform sampled source distances within largest weak component, self excluded',reciprocity='fraction of directed arcs with reverse arc present',top_one_percent='ceil(0.01*N) users; share of total directed degree (edge ends)',ground_truth_available=False,model_training_performed=False,scoring_performed=False,source_audit='pinned completed stage manifests, edge archive hashes, budgets, ranks, real bundles, training files; no local generator source hash gate',files={p.name:sha(p) for p in sorted(tmp.iterdir()) if p.is_file()})
+        manifest=dict(protocol='synthetic_control_analysis_v1',source_manifests=manifest_hashes,reference_plan_sha256=gen.plan_fingerprint(plan),reference_density=plan['real_reference'],analysis_code_sha256=sha(__file__),environment=dict(python=platform.python_version(),numpy=np.__version__,scipy=scipy.__version__,networkx=nx.__version__,matplotlib=matplotlib.__version__),seed=SEED,path_sources=PATH_SOURCES,projection='simple undirected, reciprocal arcs collapsed; clustering includes isolates; Louvain resolution 1, canonical edge insertion order',path_method='mean of uniform sampled source distances within largest weak component, self excluded',reciprocity='fraction of directed arcs with reverse arc present',top_one_percent='ceil(0.01*N) users; share of total directed degree (edge ends)',ground_truth_available=False,model_training_performed=False,scoring_performed=False,source_audit='verified input provenance, dynamic stage manifests and edge hashes, budgets, ranks, real bundles, training files; no historical hash gate',files={p.name:sha(p) for p in sorted(tmp.iterdir()) if p.is_file()})
         (tmp/'manifest.json').write_text(json.dumps(manifest,indent=2,allow_nan=False)+'\n',encoding='utf-8')
         require(not out.exists(),'Output appeared during analysis'); tmp.rename(out)
     print(f'[CONTROL ANALYSIS COMPLETE] {out}',flush=True)
@@ -288,7 +278,7 @@ def plot_all(out,rows,labels,overlaps,cov,degrees):
     fig.colorbar(im,ax=ax,shrink=.82); save(fig,'edge_overlap.png')
     fig,ax=plt.subplots(figsize=(9,5)); cats=['synthetic_only','both','mixed_only','synthetic_isolated']; captions=['Synthetic links only','Both types','Mixed links only','Isolated']; vals=np.array([[r[k] for k in cats] for r in cov]); bottom=np.zeros(len(cov));
     for i,k in enumerate(cats): ax.bar(range(len(cov)),vals[:,i],bottom=bottom,label=captions[i]); bottom+=vals[:,i]
-    ax.set_xticks(range(len(cov)),labels,rotation=30,ha='right'); ax.set_ylabel('Synthetic users'); ax.set_title('Connectivity of all 9,900 synthetic users'); ax.legend(ncol=2,loc='upper center',bbox_to_anchor=(.5,-.27)); save(fig,'synthetic_user_coverage.png')
+    ax.set_xticks(range(len(cov)),labels,rotation=30,ha='right'); ax.set_ylabel('Synthetic users'); ax.set_title(f'Connectivity of all {len(degrees[labels[0]]):,} synthetic users'); ax.legend(ncol=2,loc='upper center',bbox_to_anchor=(.5,-.27)); save(fig,'synthetic_user_coverage.png')
     fig,ax=plt.subplots(figsize=(9,6));
     for name in names:
         d=degrees[name]; vals,cnts=np.unique(d,return_counts=True); ccdf=np.cumsum(cnts[::-1])[::-1]/len(d); mask=vals>0; ax.step(vals[mask],ccdf[mask],where='post',label=shown(name))
@@ -308,16 +298,19 @@ def self_test():
             lcc=max(nx.connected_components(und),key=len); src=np.sort(np.random.default_rng(SEED).choice(sorted(lcc),size=min(PATH_SOURCES,len(lcc)),replace=False)); v=np.mean([sum(nx.single_source_shortest_path_length(und,int(s)).values())/max(1,len(lcc)-1) for s in src]); require(abs(v-r['avg_shortest_path_estimate_on_undirected_lcc'])<1e-12,'Path mismatch')
     for n in (23512,27002):
         for sc in 'AB':
-            k=np.sum([stage_design(n,'progressive',j,sc)[3] for j in (1,2,3)],axis=0); b=stage_design(n,'single_block',3,sc)[3]; require(sum(k[:3])==b[2]==110344 and list(k[3:])==b[3:],'Budget mismatch')
+            k=np.sum([stage_design(n,'progressive',j,sc,3300,control.density_budget(27002,820909))[3] for j in (1,2,3)],axis=0); b=stage_design(n,'single_block',3,sc,3300,control.density_budget(27002,820909))[3]; require(sum(k[:3])==b[2]==110344 and list(k[3:])==b[3:],'Budget mismatch')
     print('[CONTROL ANALYSIS SELF-TEST OK] Exact clustering, reciprocity, coverage, components, sampled paths and budgets. No project data read.',flush=True)
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__); g=p.add_mutually_exclusive_group(required=True); g.add_argument('--self-test',action='store_true'); g.add_argument('--verify-only',action='store_true'); g.add_argument('--analyze',action='store_true'); p.add_argument('--project-root',type=Path,default=ROOT); p.add_argument('--output-dir',type=Path); a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__); g=p.add_mutually_exclusive_group(required=True); g.add_argument('--self-test',action='store_true'); g.add_argument('--verify-only',action='store_true'); g.add_argument('--analyze',action='store_true'); p.add_argument('--project-root',type=Path,default=ROOT); p.add_argument('--output-dir',type=Path)
+    for option in ('data-root','feature-dir','synthetic-data-dir','t5-training-dir','t6-training-dir','generation-dir','control-dir'):
+        p.add_argument('--'+option,type=Path)
+    a=p.parse_args()
     if a.self_test: self_test(); return
     out=a.output_dir or a.project_root/'reports/synthetic_control_analysis'
     if a.analyze: require(not out.exists(),f'Output already exists: {out}')
-    verified=audit(a.project_root); print('[CONTROL INPUTS OK] All 16 completed stages verified. No scoring or training.',flush=True)
+    verified=audit(a.project_root, **{k:getattr(a,k) for k in ('data_root','feature_dir','synthetic_data_dir','t5_training_dir','t6_training_dir','generation_dir','control_dir')}); print('[CONTROL INPUTS OK] All 16 completed stages verified. No scoring or training.',flush=True)
     if a.analyze: analyze(a.project_root,out,verified)
 
 

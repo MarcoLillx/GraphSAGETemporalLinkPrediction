@@ -25,8 +25,6 @@ from .utils import sha256
 PROTOCOL = "real_T6_snapshot_transfer_v1"
 TRAINING_PROTOCOL = "snapshot_only_batch_node_masking_v1"
 SNAPSHOT = "Jul_25"
-# Historical reference still imported by the downstream generation modules.
-NODES, EDGES = 27002, 820909
 DEFAULT_DATA = PROJECT_ROOT / "processed" / "graphsage_temporal"
 DEFAULT_OUTPUT = PROJECT_ROOT / "reports" / "synthetic_transfer" / "real_T6" / "training"
 DEFAULT_FEATURES = PROJECT_ROOT / "embeddings" / "synthetic_snapshots"

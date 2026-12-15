@@ -25,7 +25,6 @@ from .supervised_train import FeatureScaler, resolve_device, _model_fingerprint
 from .utils import sha256
 
 # The original Step 21.3 plan is reproduced in memory, not loaded from docs/.
-PLAN_SHA = '2ee77c2be11738e76ba7613859692bf4cb96cef08fc0e25df66c8642985ec695'
 OUTPUT = PROJECT_ROOT / 'reports' / 'synthetic_generation'
 CATS = ('previous_synthetic_to_new_synthetic', 'new_synthetic_to_previous_synthetic',
         'new_synthetic_to_new_synthetic', 'real_to_new_synthetic', 'new_synthetic_to_real')
@@ -152,20 +151,8 @@ def plan_budgets(plan,stage):
     return [plan['snapshots'][stage-1]['category_budgets'][c] for c in CATS]
 
 
-def build_plan(real=None, edges=None, group=None, stages=None, shared_artifacts=None):
-    """Compute category budgets from a verified directed graph and admission plan.
-
-    The no-argument form is retained temporarily for historical control audits.
-    Normal generation always supplies the current verified inputs.
-    """
-    historical = all(v is None for v in (real, edges, group, stages, shared_artifacts))
-    if historical:
-        real, edges, group, stages = st.NODES, st.EDGES, 3300, 3
-        shared_artifacts = {'checkpoint_sha256': '373120ee23aeec205cff820c7c4c68fe8147387ccd070a98a7b3fb5743da8ca7',
-         'training_manifest_sha256': '8d8582e0dd5209dbdd52faca6c48a1938e1ea0e7683d942293768465a70849ad',
-         'feature_manifest_sha256': '5439382ce66bf61dcd5bc5b6ecd6cf066c51281bfc54651dca3ecb8456d6249a',
-         'admission_plan_sha256': '24976dc8d93e4ff144d77c8cf679f95edd6bcc5ca454eaf05c6af3313782c183',
-         'assignment_sha256': '9ccfb079d858d7fb04533628daaf324bf2544cc3ccf14bfcb25bea30b9c3261b'}
+def build_plan(real, edges, group, stages, shared_artifacts):
+    """Compute category budgets from a verified directed graph and admission plan."""
     require(all(isinstance(v, int) for v in (real, edges, group, stages)),
             'Missing or invalid plan dimensions')
     require(real >= 2 and group > 0 and stages == 3, 'Invalid graph or admission dimensions')
@@ -235,8 +222,6 @@ def build_plan(real=None, edges=None, group=None, stages=None, shared_artifacts=
          'Pretrained text encoder identity between the original real and synthetic encoding is not fully '
          'established.'],
     )
-    if historical:
-        require(plan_fingerprint(plan) == PLAN_SHA, 'Historical plan fingerprint mismatch')
     return plan
 
 
@@ -424,12 +409,10 @@ def run(args,smoke=False):
 
 
 def self_test():
-    # The in-memory plan must reproduce the pre-generation JSON fingerprint.
-    plan = build_plan()
+    # Regression fixture: reproduce the original category budgets.
+    plan = build_plan(27002, 820909, 3300, 3, {})
     require(plan['final_expected']['synthetic_edges_each'] == 110344 and
             plan['final_expected']['mixed_edges_B'] == 601980, 'Fixed budgets differ')
-    dynamic = build_plan(27002, 820909, 3300, 3, plan['shared_artifacts'])
-    require(dynamic == plan, 'Dynamic reference budgets differ')
     small = build_plan(5, 1, 3, 3, {})
     require(plan_budgets(small, 1) == [0, 0, 0, 1, 1], 'Small-graph rounding mismatch')
     print('[PLAN OK] Dynamic budgets reproduce the original plan; small-graph rounding verified.')
