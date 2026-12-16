@@ -2,9 +2,6 @@
 
 A case study on inductive link prediction in a directed social network and the transfer of learned link-scoring models to synthetic users.
 
-**Author:** Marco Angelo Lillo  
-**Supervisor:** Francesco Benedetti
-
 ## Overview
 
 The project investigates whether a model trained on an observed social graph can rank potential connections involving newly observed users. It combines cumulative textual representations with a direction-aware GraphSAGE encoder and a directed link decoder. The main experiments are:
