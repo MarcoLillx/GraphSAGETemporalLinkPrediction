@@ -1,3 +1,31 @@
-.git
-Dockerfile*
-.gitignore
+# Include only the source and raw inputs required by the image.
+**
+!Dockerfile
+!requirements.txt
+!README.md
+!LICENSE.txt
+!analyze_temporal_graphs.py
+!bert_encoding_temporal.py
+!prepare_graphsage_data.py
+!prepare_synthetic_features.py
+!verify_embeddings.py
+!verify_graphsage_conversion.py
+!graphsage/
+!graphsage/**
+!dataset/
+!dataset/**
+
+# Exclude caches, local credentials, and incidental generated artifacts.
+**/__pycache__
+**/__pycache__/**
+**/*.pyc
+**/*.pyo
+**/.env
+**/.env.*
+**/.DS_Store
+**/*.pt
+**/*.pth
+**/*.pkl
+**/*.pickle
+**/*.npz
+**/*.npy

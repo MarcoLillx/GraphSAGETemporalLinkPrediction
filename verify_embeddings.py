@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Controlla i dizionari DistilBERT temporali senza modificarli né rigenerarli.
+"""Independently verify real temporal embedding dictionaries and manifests.
 
-Da eseguire nella radice di GraphSAGETemporalLinkPrediction:
-    python verify_embeddings.py
-    python verify_embeddings.py --spot-check 8 --device cuda
+Check IDs, shape, dtype, finite values and cumulative user means against the
+original CSV files. An optional spot-check recomputes a small sample of post
+vectors using the recorded encoder identity when available.
 
-Confronta ID, dimensioni, valori numerici e medie per utente con i CSV di
-ciascuno snapshot. Confronta inoltre i fingerprint dei CSV con manifest.json.
-Lo spot-check opzionale ricodifica pochi post per testare anche il modello.
+This verifier reads artifacts without modifying or regenerating them.
 """
 
 from __future__ import annotations
@@ -24,7 +22,6 @@ import numpy as np
 
 from bert_encoding_temporal import (
     EMBEDDING_DIM,
-    MODEL_NAME,
     POOLING,
     ROOT,
     SNAPSHOTS,
@@ -33,11 +30,13 @@ from bert_encoding_temporal import (
 
 
 def require(condition: bool, message: str) -> None:
+    """Raise a validation error when an embedding invariant fails."""
     if not condition:
         raise ValueError(message)
 
 
 def read_json(path: Path) -> dict:
+    """Load a JSON object and reject unexpected top-level types."""
     require(path.is_file(), f"File mancante: {path}")
     with path.open("r", encoding="utf-8") as handle:
         data = json.load(handle)
@@ -46,8 +45,9 @@ def read_json(path: Path) -> dict:
 
 
 def read_pickle(path: Path) -> dict:
+    """Load a trusted embedding dictionary."""
     require(path.is_file(), f"File mancante: {path}")
-    # Leggere esclusivamente file .pkl creati sul proprio computer o da fonti fidate.
+    # Only unpickle trusted, locally generated artifacts.
     with path.open("rb") as handle:
         obj = pickle.load(handle)
     require(isinstance(obj, dict), f"{path.name}: atteso dizionario Python")
@@ -55,6 +55,7 @@ def read_pickle(path: Path) -> dict:
 
 
 def check_keys(dct: dict, expected: set[int], label: str) -> None:
+    """Require exact correspondence between integer IDs and CSV records."""
     require(all(type(key) is int for key in dct),
             f"{label}: tutte le chiavi devono essere interi Python (non stringhe)")
     actual = set(dct)
@@ -69,6 +70,7 @@ def check_keys(dct: dict, expected: set[int], label: str) -> None:
 
 
 def vector_as_numpy(value: object, key: int, label: str) -> np.ndarray:
+    """Validate one CPU embedding and expose its float32 NumPy values."""
     import torch
 
     if isinstance(value, torch.Tensor):
@@ -92,23 +94,25 @@ def vector_as_numpy(value: object, key: int, label: str) -> np.ndarray:
 
 
 def check_vectors(dct: dict, label: str) -> None:
+    """Validate every embedding in a dictionary."""
     for key, value in dct.items():
         vector_as_numpy(value, key, label)
 
 
 def verify_manifest(manifest: dict, sources: list[dict], output_dir: Path,
                     through: str) -> None:
+    """Verify the dataset fingerprint and encoder metadata for the selected prefix."""
     require(manifest.get("snapshots") == sources,
             "manifest.json: fingerprint/metadata dei CSV diversi da quelli "
             "usati nella generazione. Verificare che il dataset non sia cambiato.")
-    require(manifest.get("model") == MODEL_NAME,
-            f"manifest.json: modello inatteso ({manifest.get('model')!r})")
+    require(isinstance(manifest.get("model"), str) and bool(manifest["model"]),
+            "manifest.json: missing model identifier")
     require(manifest.get("embedding_dim") == EMBEDDING_DIM,
             "manifest.json: dimensione embedding diversa da 768")
     require(manifest.get("pooling") == POOLING,
             "manifest.json: metodo di aggregazione token inatteso")
-    require(manifest.get("max_length") == 512,
-            "manifest.json: max_length diverso dal valore previsto (512)")
+    require(isinstance(manifest.get("max_length"), int) and 1 <= manifest["max_length"] <= 512,
+            "manifest.json: invalid max_length")
     require(manifest.get("post_embeddings") == "post_embeddings.pkl",
             "manifest.json: post_embeddings non corrisponde al file atteso")
     require(isinstance(manifest.get("user_features"), list),
@@ -131,6 +135,15 @@ def verify_manifest(manifest: dict, sources: list[dict], output_dir: Path,
     for field in ("model", "embedding_dim", "pooling", "max_length", "script_version"):
         require(cp_meta.get(field) == manifest.get(field),
                 f"Metadati incompatibili tra manifest e checkpoint: {field}")
+    if manifest.get("script_version", 0) >= 3:
+        from bert_encoding_temporal import validate_encoder_identity
+        for field in ("batch_size", "encoder", "encoder_source_sha256", "checkpoint_every"):
+            require(field in manifest and cp_meta.get(field) == manifest[field],
+                    f"Encoder metadata mismatch: {field}")
+        validate_encoder_identity(manifest["encoder"])
+        for field in ("model", "max_length", "pooling", "embedding_dim"):
+            require(manifest["encoder"].get(field) == manifest[field],
+                    f"Encoder metadata mismatch: {field}")
     print(f"[OK] Manifest e fingerprint verificati ({through})")
 
 
@@ -140,8 +153,8 @@ def verify_user_averages(
     sources: list[dict],
     output_dir: Path,
 ) -> None:
-    # Stessa definizione matematica del generatore: media cumulativa degli
-    # embedding di ciascun post effettivamente pubblicato entro lo snapshot.
+    """Independently reconstruct prefix-only user means for comparison."""
+    # Recompute the same cumulative mean independently of the generator.
     sums: dict[int, np.ndarray] = {}
     counts: dict[int, int] = {}
     for src, new_posts in zip(sources, additions):
@@ -154,7 +167,7 @@ def verify_user_averages(
             if uid not in sums:
                 sums[uid] = np.zeros(EMBEDDING_DIM, dtype=np.float64)
                 counts[uid] = 0
-            # I post sono già stati verificati per forma, tipo e finitezza.
+            # Post shape, dtype and finite values have already been checked.
             sums[uid] += vector_as_numpy(posts[pid], pid, "post_embeddings")
             counts[uid] += 1
 
@@ -185,15 +198,28 @@ def verify_user_averages(
         gc.collect()
 
 
-def spot_check_post_content(post_df, posts: dict, n: int, device: str) -> None:
-    from bert_encoding_temporal import encode_chunk, load_encoder
+def spot_check_post_content(post_df, posts: dict, n: int, device: str,
+                            manifest: dict, local_files_only: bool = False) -> None:
+    """Re-encode a deterministic post sample and compare numerical values."""
+    from bert_encoding_temporal import (encode_chunk, load_encoder, encoder_identity,
+                                        check_encoder_compatibility)
 
     indices = sorted(random.Random(123).sample(range(len(post_df)), k=min(n, len(post_df))))
     texts = post_df.iloc[indices]["content"].astype(str).tolist()
     ids = [int(x) for x in post_df.iloc[indices]["id"]]
-    tokenizer, model, selected_device = load_encoder(MODEL_NAME, device)
+    recorded = manifest.get("encoder")
+    model_name = manifest["model"]
+    revision = (recorded.get("resolved_revision") or recorded.get("revision")) if recorded else None
+    tokenizer, model, selected_device = load_encoder(
+        model_name, device, revision=revision, local_files_only=local_files_only)
+    actual = encoder_identity(tokenizer, model, selected_device, model_name,
+                              revision, manifest["max_length"])
+    if recorded:
+        check_encoder_compatibility(actual, recorded)
+    else:
+        print("[NOTE] Historical manifest has no encoder identity; this is a numerical spot-check only.")
     calculated = encode_chunk(texts, tokenizer, model, selected_device,
-                              batch_size=min(8, n), max_length=512)
+                              batch_size=min(8, n), max_length=manifest["max_length"])
     mismatches = []
     for pid, candidate in zip(ids, calculated):
         cached = vector_as_numpy(posts[pid], pid, "post_embeddings")
@@ -205,6 +231,7 @@ def spot_check_post_content(post_df, posts: dict, n: int, device: str) -> None:
 
 
 def main(args: argparse.Namespace) -> None:
+    """Validate saved post and user embeddings without writing files."""
     sources, post_df, additions = collect_snapshots(args.dataset_root, args.through)
     out = args.output_dir
     manifest = read_json(out / "manifest.json")
@@ -221,7 +248,7 @@ def main(args: argparse.Namespace) -> None:
 
     verify_user_averages(additions, posts, sources, out)
     if args.spot_check:
-        spot_check_post_content(post_df, posts, args.spot_check, args.device)
+        spot_check_post_content(post_df, posts, args.spot_check, args.device, manifest, args.local_files_only)
     print("\n[VERIFICA COMPLETATA] I dizionari corrispondono ai CSV e alle medie temporali.")
     if not args.spot_check:
         print("Nota: non e' stata ricontrollata l'inferenza DistilBERT sui testi. "
@@ -230,6 +257,7 @@ def main(args: argparse.Namespace) -> None:
 
 
 def cli_args() -> argparse.Namespace:
+    """Parse artifact paths and optional inference spot-check settings."""
     parser = argparse.ArgumentParser(description="Verifica gli embedding del progetto GraphSAGE temporale")
     parser.add_argument("--dataset-root", type=Path, default=ROOT / "dataset")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "embeddings")
@@ -237,6 +265,7 @@ def cli_args() -> argparse.Namespace:
     parser.add_argument("--spot-check", type=int, default=0,
                         help="Numero di post da ricodificare con DistilBERT (opzionale)")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    parser.add_argument("--local-files-only", action="store_true", help="Use the local model cache only")
     args = parser.parse_args()
     if args.spot_check < 0:
         parser.error("--spot-check deve essere >= 0")

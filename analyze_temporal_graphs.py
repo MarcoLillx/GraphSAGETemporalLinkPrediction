@@ -1,20 +1,11 @@
 #!/usr/bin/env python3
-"""Audit NON distruttivo dei sei grafi reali per GraphSAGE Temporal Link Prediction.
+"""Audit observed temporal graphs and existing user features without mutation.
 
-Input (root del progetto):
-  dataset/<snapshot>/posts_current_snapshot.csv
-  dataset/<snapshot>/posts_incremental.csv
-  dataset/<snapshot>/social_network.edg   (source follower -> target followed)
-  embeddings/manifest.json
-  embeddings/user_features_<snapshot>.pkl
+Check cumulative post snapshots, directed edge lists (follower -> followed),
+and feature coverage. Report graph changes, input violations and candidate
+counts in summary.csv and details.json under reports/graph_audit/.
 
-Output:
-  reports/graph_audit/summary.csv
-  reports/graph_audit/details.json
-
-Non genera grafi per il training, non modifica .edg, CSV o embedding.
-Richiede bert_encoding_temporal.py nella stessa cartella, per riutilizzare
-ESATTAMENTE la validazione dei CSV usata nella generazione degli embedding.
+The audit never generates training graphs or alters the original input data.
 """
 
 from __future__ import annotations
@@ -32,11 +23,11 @@ from bert_encoding_temporal import ROOT, SNAPSHOTS, collect_snapshots
 
 
 class AuditError(ValueError):
-    """Errore dei dati che rende inaffidabile la costruzione del grafo."""
+    """Raised when source data cannot support a reliable graph audit."""
 
 
 def first_examples(items: set[Any], limit: int = 5) -> list[Any]:
-    """Esempi riproducibili, ordinati per ID numerici ove possibile."""
+    """Return reproducibly ordered examples using numeric ID order."""
     def sort_key(x: Any) -> Any:
         if isinstance(x, tuple):
             return tuple(int(y) for y in x)
@@ -45,13 +36,10 @@ def first_examples(items: set[Any], limit: int = 5) -> list[Any]:
 
 
 def read_edges(path: Path, users: set[str]) -> dict[str, Any]:
-    """Legge una edge list orientata e calcola statistiche SENZA alterare i dati.
+    """Read a directed edge list and compute statistics without altering input.
 
-    Sono accettati spazi/tab come separatori. Ogni riga non vuota deve avere
-    ESATTAMENTE due ID decimali canonici, senza intestazione o pesi.
-    Gli archi duplicati e i self-loop vengono riportati e rimossi soltanto
-    dalla rappresentazione in memoria usata per l'audit.
-    """
+    Require two canonical decimal IDs per nonempty line. Duplicate edges and
+    self-loops are reported and removed only from the in-memory audit graph."""
     if not path.is_file():
         raise AuditError(f"File .edg mancante: {path}")
 
@@ -121,15 +109,11 @@ def read_edges(path: Path, users: set[str]) -> dict[str, Any]:
 
 
 def check_features(embeddings_root: Path, name: str, users: set[str]) -> None:
-    """Confronta tutti gli ID utente del grafo con le chiavi del .pkl.
-
-    Formato/dimensioni/medie degli embedding sono già coperti da
-    verify_embeddings.py; questo audit controlla la compatibilità della rete.
-    """
+    """Validate the existing user feature dictionary against the graph users."""
     path = embeddings_root / f"user_features_{name.replace(' ', '_')}.pkl"
     if not path.is_file():
         raise AuditError(f"Dizionario delle feature mancante: {path}")
-    # Caricare file pickle soltanto se creati localmente e attendibili.
+    # Only unpickle trusted, locally generated artifacts.
     with path.open("rb") as handle:
         dictionary = pickle.load(handle)
     if not isinstance(dictionary, dict):
@@ -150,8 +134,8 @@ def check_features(embeddings_root: Path, name: str, users: set[str]) -> None:
 
 
 def audit(args: argparse.Namespace) -> int:
-    # Riusa gli stessi controlli su ID, post cumulativi e fingerprint della
-    # pipeline che ha generato i dizionari; non carica alcun modello BERT.
+    """Audit the selected temporal prefix and write a summary of the findings."""
+    # Reuse the encoding input checks without loading a language model.
     sources, combined_posts, additions = collect_snapshots(args.dataset_root, args.through)
     del combined_posts  # Non serve ricodificare o mantenere il testo dei post.
 
@@ -161,7 +145,7 @@ def audit(args: argparse.Namespace) -> int:
             raise AuditError(f"Manifest degli embedding mancante: {manifest_path}")
         with manifest_path.open("r", encoding="utf-8") as handle:
             manifest = json.load(handle)
-        # Il manifest è stato generato dopo l'ultimo snapshot completo.
+        # The manifest was generated after the last complete snapshot.
         original_sources = manifest.get("snapshots")
         if not isinstance(original_sources, list) or original_sources[:len(sources)] != sources:
             raise AuditError(
@@ -204,7 +188,7 @@ def audit(args: argparse.Namespace) -> int:
         total_nodes = len(nodes)
         n_old = len(previous_nodes)
         n_new = len(introduced_nodes)
-        # Coppie ordinate senza self-loop con ALMENO un nodo nuovo.
+        # Ordered pairs without self-loops and with at least one new node.
         candidates_involving_new = 2 * n_old * n_new + n_new * (n_new - 1)
         known_positive_involving_new = (
             categories["new_to_new"] + categories["new_to_old"] + categories["old_to_new"]
@@ -274,7 +258,7 @@ def audit(args: argparse.Namespace) -> int:
                 f"(es. {first_examples(missing_edges)})"
             )
         if categories["old_to_old"] and previous_nodes:
-            # Non è vietato in assoluto, ma il target prevede solo nuovi nodi.
+            # Old-to-old additions are possible, but outside this experiment target.
             print(f"    [ATTENZIONE] {categories['old_to_old']:,} archi nuovi tra utenti già presenti: "
                   "la policy di test sui soli nodi nuovi non li valuterà")
 
@@ -316,6 +300,7 @@ def audit(args: argparse.Namespace) -> int:
 
 
 def cli_args() -> argparse.Namespace:
+    """Parse audit paths and temporal scope."""
     parser = argparse.ArgumentParser(
         description="Analizza gli snapshot reali .edg e controlla la coerenza con CSV e feature."
     )

@@ -1,0 +1,19 @@
+# Reference environment: CPython 3.14.6 (standard, non-free-threaded).
+# Install the appropriate PyTorch wheel first (CPU or CUDA 12.8; see README).
+# The public version pin accepts either +cpu or +cu128 without replacing it.
+torch==2.11.0
+numpy==2.5.5
+pandas==3.1.1
+scipy==1.18.1
+networkx==3.7
+matplotlib==3.11.2
+tqdm==4.70.1
+transformers==5.23.0
+
+# Pin the encoder ecosystem as well: model resolution and tokenization.
+huggingface-hub==2.4.0
+tokenizers==0.23.3
+safetensors==0.8.0
+
+# Remaining transitive/platform-specific dependencies are resolved by pip.
+# Record the resolved environment with `python -m pip freeze`.

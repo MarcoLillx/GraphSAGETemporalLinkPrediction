@@ -1,0 +1,17 @@
+# Preserve exact experimental source fingerprints on every platform.
+/bert_encoding_temporal.py text eol=lf
+/graphsage/aggregators.py text eol=lf
+/graphsage/metrics.py text eol=lf
+/graphsage/minibatch.py text eol=lf
+/graphsage/models.py text eol=lf
+/graphsage/prediction.py text eol=lf
+/graphsage/snapshot_batch.py text eol=lf
+/graphsage/supervised_train.py text eol=lf
+/graphsage/synthetic_analysis.py text eol=lf
+/graphsage/synthetic_control_analysis.py text eol=lf
+/graphsage/synthetic_control_experiments.py text eol=lf
+/graphsage/synthetic_feature_analysis.py text eol=lf
+/graphsage/synthetic_generation.py text eol=lf
+/graphsage/synthetic_transfer.py text eol=lf
+/graphsage/utils.py text eol=lf
+/prepare_synthetic_features.py text eol=lf

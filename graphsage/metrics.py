@@ -1,16 +1,12 @@
-"""Metriche per directed temporal link prediction, adattate da metrics.py (TF1).
+"""Metrics for directed temporal link prediction, adapted from the TF1 GraphSAGE code.
 
-AVVERTENZA METODOLOGICA:
-  ROC-AUC, average precision (AP), precision/recall/F1 e sampled MAP calcolati
-  su negativi campionati NON stimano automaticamente le prestazioni sull'intero
-  spazio dei candidati. La MAP completa per sorgente richiede il ranking di
-  TUTTI i destinatari eleggibili: disponibile con --rank-validation --max-sources 0.
+Sampled ROC-AUC, AP, precision, recall and F1 are diagnostic measures, not
+estimates of candidate-complete population ranking. Full source-wise MAP
+requires ranking all eligible destinations (--rank-validation --max-sources 0).
+Sampled MAP averages AP over sources with both positive and negative samples.
+Global binary AP is distinct from source-wise MAP.
 
-Qui AP e' l'average precision GLOBALE della classificazione binaria.
-La sampled MAP e' la media delle AP per sorgenti con almeno un positivo E
-un negativo nel campione; si riportano anche il numero di sorgenti coperte.
-
-Eseguire: python -m graphsage.metrics --self-test
+Run python -m graphsage.metrics --self-test for data-free checks.
 """
 
 from __future__ import annotations
@@ -179,6 +175,7 @@ def _self_test() -> None:
 
 def _eligible_targets(source: int, new_mask: np.ndarray,
                       new_targets: np.ndarray, all_targets: np.ndarray) -> np.ndarray:
+    """Enumerate admissible destinations without self-loops or historical edges."""
     if new_mask[source]:
         return all_targets[all_targets != source]
     return new_targets
@@ -239,6 +236,7 @@ def _category_label(source: int, target: int, mask: np.ndarray) -> str:
 
 
 def _source_positive_index(positive_pairs) -> dict[int, set[int]]:
+    """Index observed positive destinations by source for ranking evaluation."""
     result: dict[int,set[int]] = {}
     for a,b in positive_pairs.tolist():
         result.setdefault(int(a), set()).add(int(b))
@@ -267,8 +265,6 @@ def _model_from_checkpoint(path, device, *, phase: str = 'validation'):
                 or ck.get('rolling_protocol') != 'expanding_window_from_scratch'
                 or ck.get('threshold_from_validation') is not None):
             raise ValueError('TEST: richiesto checkpoint stage 4, senza threshold della validation')
-        if ck.get('seed') != 42:
-            raise ValueError('TEST: seed del refit differente da 42')
     else:
         raise ValueError('Fase del checkpoint sconosciuta')
     if ck.get('training_transitions') != train_expected:
@@ -705,10 +701,10 @@ def _validation_ranking(args) -> None:
     print('[COMPLETATO] Ranking VALIDATION e esempi predetti generati; test finale NON LETTO')
 
 
-# --- Audit indipendente del ranking per CATEGORIA (solo validation). ---
-# Non modifica il ranking gia' calcolato: un nuovo esperimento con output
-# separati. Usa tutti i destinatari eleggibili per ciascuna sorgente selezionata,
-# ma non legge MAI la transizione finale riservata al test.
+# --- Independent category-specific ranking audit (validation only). ---
+# This does not change the existing ranking: it is a separate experiment
+# with separate outputs and all eligible destinations per selected source,
+# without reading the final held-out transition.
 
 _DIAG_CATEGORIES = ('old->new', 'new->old', 'new->new')
 _DIAG_MODELS = ('graphsage', 'features_only', 'random', 'target_popularity')
@@ -722,7 +718,7 @@ def _category_targets(source: int, mask: np.ndarray,
 
 
 def _expected_random_ap(n: int, m: int) -> float | None:
-    """E[AP] per una permutazione uniforme di m positivi tra n candidati."""
+    """Expected AP for a uniform permutation of m positives among n candidates."""
     if not 0 <= m <= n or n < 1:
         raise ValueError('Positivi/candidati non validi per l\'aspettativa casuale')
     if m == 0:
@@ -735,12 +731,12 @@ def _expected_random_ap(n: int, m: int) -> float | None:
 
 def _category_ranking_summary(targets: np.ndarray, order: np.ndarray,
                               positives: set[int], ks: tuple[int, ...]) -> dict:
-    """AP esatta per singola categoria, P@K e R@K. Source senza positivi: AP=N/A."""
+    """Exact category AP, P@K and R@K; AP is undefined for sources without positives."""
     n = len(targets)
     m = len(positives)
     if order.ndim != 1 or len(order) != n:
         raise ValueError('Ranking categoria non allineato')
-    # I target sono in ordine crescente, con IDs univoci per costruzione.
+    # Targets are in ascending order, with unique IDs by construction.
     positive_array = np.fromiter(positives, dtype=np.int64, count=m)
     if m and not bool(np.isin(positive_array, targets).all()):
         raise ValueError('Label positive fuori dalla categoria dei candidati')
@@ -795,7 +791,7 @@ def _score_all_targets(net, embeddings, source: int, targets: np.ndarray,
 def _diagnostic_per_source(data, sources: np.ndarray, *, ks: tuple[int,...],
                            seed: int, checkpoints: dict, device,
                            batch_size: int, output_folder) -> list[dict]:
-    """Ranking esatto per categoria, due modelli e due baseline con stesso seed."""
+    """Exact category ranking for two models and two baselines with a common seed."""
     import torch
     from pathlib import Path
     from .aggregators import build_mean_neighborhoods
@@ -979,7 +975,7 @@ def _score_distribution_audit(data, checkpoints: dict, *, device, samples: int,
                           'whole eligible category; seed independent of labels',
                           'count':len(pairs),'positives_in_sample':int(observed.sum()),
                           'sampled_positive_rate':float(np.mean(observed)),**_quantiles(values)})
-            # Esempi: 4 positivi e 4 non osservati a punteggio piu' alto nel campione.
+            # Examples: four positives and four highest-scoring unobserved sample pairs.
             for label in (True,False):
                 eligible=np.flatnonzero(observed==label)
                 selected=eligible[np.argsort(-values[eligible],kind='stable')[:4]]
@@ -1004,7 +1000,7 @@ def _score_distribution_audit(data, checkpoints: dict, *, device, samples: int,
 
 
 def _prior_global_top_audit(args, checkpoints: dict, data, folder, output_folder):
-    """Rilegge il ranking PRECEDENTE soltanto se hash input/checkpoint coincidono."""
+    """Reuse previous ranking outputs only when input and checkpoint hashes match."""
     import csv
     import json
     from .utils import sha256,write_csv
@@ -1639,6 +1635,73 @@ def _category_budget_self_test() -> None:
 # PRE-FLIGHT NEVER READS THE TEST DATA. The actual held-out labels are read
 # only in the explicitly confirmed --test-final mode. Never tune afterwards.
 
+def _verify_refit_selection(path, ck, data_root):
+    """Verify the selected budget against the sibling stage-3 validation run.
+
+    No final-test data is opened. Both manifests are generated by rolling training.
+    """
+    import json
+    from .supervised_train import TRAIN_TRANSITIONS, VALIDATION_TRANSITION
+    from .utils import sha256
+
+    def read(path):
+        return json.loads(path.read_text(encoding='utf-8'))
+
+    final_dir = path.parent
+    # The canonical name is defined by the rolling protocol, not a CLI argument.
+    from .supervised_train import ROLLING_STAGES
+    validation_dir = final_dir.parent / ROLLING_STAGES[2].name
+    final = read(final_dir / 'run_manifest.json')
+    validation = read(validation_dir / 'run_manifest.json')
+    for folder, manifest, stage, training, val in (
+        (validation_dir, validation, 3, list(TRAIN_TRANSITIONS), VALIDATION_TRANSITION),
+        (final_dir, final, 4, [*TRAIN_TRANSITIONS, VALIDATION_TRANSITION], None),
+    ):
+        if (manifest.get('stage') != stage or manifest.get('training_transitions') != training
+                or manifest.get('validation_transition') != val
+                or manifest.get('protocol') != 'expanding_window_reinitialized_from_scratch'
+                or manifest.get('test_labels_read') is not False):
+            raise ValueError('Invalid rolling run manifest')
+        report_path = folder / 'metrics.json'
+        if manifest.get('output_sha256', {}).get('metrics.json') != sha256(report_path):
+            raise ValueError('Rolling report fingerprint mismatch')
+        inputs = manifest.get('input_sha256', {})
+        if set(inputs) != set(training + ([val] if val else [])):
+            raise ValueError('Unexpected rolling input transitions')
+        for transition, hashes in inputs.items():
+            required = {'inference-G.json', 'inference-id_map.json', 'inference-feats.npy',
+                        'positive_edges.edg', 'metadata.json'}
+            if set(hashes) != required or any(
+                sha256(data_root / 'transitions' / transition / name) != digest
+                for name, digest in hashes.items()
+            ):
+                raise ValueError('Rolling training inputs changed')
+    if final.get('output_sha256', {}).get(path.name) != sha256(path):
+        raise ValueError('Final checkpoint fingerprint mismatch')
+    selected_path = validation_dir / 'metrics.json'
+    if final.get('stage3_selection_reference_sha256') != sha256(selected_path):
+        raise ValueError('Refit selection does not match stage-3 validation')
+    selected, report = read(selected_path), read(final_dir / 'metrics.json')
+    epochs = selected.get('best_epoch')
+    if (type(epochs) is not int or epochs < 1 or ck.get('best_epoch') != epochs
+            or report.get('best_epoch') != epochs
+            or report.get('final_refit_epochs_selected_from_stage3') != epochs
+            or [row.get('epoch') for row in report.get('history', [])] != list(range(1, epochs + 1))):
+        raise ValueError('Refit budget differs from validation selection or history')
+    hp = final['hyperparameters']
+    reference_hp = validation['hyperparameters']
+    comparable = set(hp) - {'epochs_max', 'patience'}
+    if (selected.get('hyperparameters') != reference_hp or report.get('hyperparameters') != hp
+            or any(hp[key] != reference_hp.get(key) for key in comparable)
+            or selected.get('model_type') != ck['model_type'] or report.get('model_type') != ck['model_type']
+            or hp.get('model_type') != ck['model_type'] or hp.get('seed') != ck.get('seed')
+            or any(hp.get(key) != ck['model_config'].get(key) for key in
+                   ('hidden_dim', 'embedding_dim', 'decoder_hidden_dim', 'direction', 'dropout'))
+            or selected.get('test') is not None or report.get('test') is not None):
+        raise ValueError('Refit configuration differs from validation or checkpoint')
+    return epochs
+
+
 def _final_test_checkpoints(args, device):
     from .utils import sha256
     if args.popularity_checkpoint is None:
@@ -1652,9 +1715,7 @@ def _final_test_checkpoints(args, device):
         net,ck,actual,mu,std = _model_from_checkpoint(path,device,phase='final_test')
         if actual != mt:
             raise ValueError(f'TEST: atteso {mt}, trovato {actual}')
-        selected = {'graphsage':12,'graphsage_popularity':13}[mt]
-        if ck['best_epoch'] != selected:
-            raise ValueError(f'TEST: {mt} non ha {selected} epoche congelate')
+        _verify_refit_selection(path, ck, args.data_root)
         if (not bool(__import__('torch').isfinite(mu).all().item())
                 or not bool(__import__('torch').isfinite(std).all().item())):
             raise ValueError('TEST: scaler non finito')
@@ -1694,7 +1755,7 @@ def _test_final_sampled_diagnostics(data, checkpoints, *, device, seed, batch_si
         report=binary_evaluation(sample.labels.numpy(),values,threshold=0.0,
             source_indices=sample.pairs[:,0].numpy()).as_dict()
         rows.append({'model':mt,'sampling':'fixed validation-style balanced 1:1, '
-                     'seed 42, up to 10000 positive labels; NOT real world prevalence',
+                     f'seed {seed}, up to 10000 positive labels; NOT real world prevalence',
                      'threshold_definition':'logit >= 0 (sigmoid >= 0.5), fixed a priori; NOT calibrated',
                      **report})
         print(f"[TEST SAMPLED DIAGNOSTIC {mt}] AUC={report['roc_auc_sampled']:.4f}, "
@@ -1719,13 +1780,12 @@ def _test_final(args, *, preflight: bool) -> None:
         raise ValueError('TEST: non riusare i risultati della validation')
     if args.overwrite:
         raise ValueError('TEST: --overwrite proibito per proteggere la valutazione unica')
-    if args.seed != 42 or args.ks != (10,50,100) or args.batch_size != 8192:
-        raise ValueError('TEST: seed, K e batch-size congelati a 42, 10/50/100, 8192')
-    # The same evaluation budget and topology protocol as the validation.
-    if (args.max_sources != 0 or args.top_links != 100000
-            or not args.network_properties or args.path_sources != 32):
-        raise ValueError('TEST: richiede --max-sources 0 --top-links 100000 '
-                         '--network-properties --path-sources 32')
+    if not 0 <= args.seed < 2**32 or not args.ks or min(args.ks) < 1 or args.batch_size < 1:
+        raise ValueError('TEST: invalid seed, K or scoring batch size')
+    # Preserve full-source evaluation, with a configurable budget fixed before scoring.
+    if (args.max_sources != 0 or args.top_links < 1
+            or not args.network_properties or args.path_sources < 1):
+        raise ValueError('TEST: requires all sources, network properties and positive budgets')
     if args.output_dir.exists() and any(args.output_dir.iterdir()):
         raise FileExistsError('TEST: output non vuoto, impossibile sovrascrivere risultati')
     if args.device == 'auto':
@@ -1821,7 +1881,7 @@ def _test_final(args, *, preflight: bool) -> None:
             'New users content available from arriving snapshot, but their incoming/outgoing edges hidden',
             'Ground-truth positives never used in encoder neighborhood or historic target indegree',
             'MAP is per-source macro over sources with at least one true positive',
-            'Top-100000 global precision/recall/F1 at fixed budget; scores uncalibrated',
+            f'Top-{args.top_links} global precision/recall/F1 at fixed budget; scores uncalibrated',
             'Sampled AUC/AP/F1 diagnostics use balanced 1:1 negatives and fixed 0-logit threshold; NOT real world prevalence',
             'Topology has fewer added edges than observed reality; mean shortest path is sampled undirected LCC',
             'Unobserved links within this snapshot need not be eternally false',

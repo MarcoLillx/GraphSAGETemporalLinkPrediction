@@ -1,22 +1,13 @@
 #!/usr/bin/env python3
-"""Verifica indipendente dei bundle GraphSAGE temporali, senza modificarli.
+"""Independently verify temporal GraphSAGE bundles without modifying them.
 
-Dalla radice del progetto:
-    python verify_graphsage_conversion.py
+Validate node order, append-only indices, exact directed edges, float32
+features, compatibility labels and conversion provenance. Inference graphs
+must contain historical edges only; separate positive edges must equal the
+observed edge delta. Only the requested temporal prefix is inspected.
 
-Controlli completi per i sei snapshot e le cinque transizioni:
-- file JSON node-link orientati e ordine dei nodi coerente con id_map;
-- tutti gli archi identici all'edge list .edg originale deduplicata e senza loop;
-- matrice delle feature float32, dimensione 768, righe esatte rispetto ai .pkl;
-- etichette tecniche class_map tutte zero;
-- ID storici stabili e nuovi utenti con indici consecutivi;
-- inference-G con ESCLUSIVAMENTE gli archi storici e tutti i nuovi nodi;
-- positive_edges.edg identico a E(t+1)\\E(t) e disgiunto da inference-G;
-- metadata e conversion_manifest coerenti con i file.
-
-Non richiede la GPU, non genera alcun file, non carica il modello DistilBERT.
-Nota: il controllo verifica la conversione, non la correttezza scientifica
-      della futura strategia di training/test e di negative sampling.
+No GPU or DistilBERT inference is required. Structural verification does not
+establish the correctness of downstream sampling, normalization or training.
 """
 
 from __future__ import annotations
@@ -32,18 +23,23 @@ from pathlib import Path
 import numpy as np
 
 from bert_encoding_temporal import EMBEDDING_DIM, ROOT, SNAPSHOTS, collect_snapshots
+from prepare_graphsage_data import bundle_hashes
+from graphsage.utils import sha256
 
 
 class VerificationError(ValueError):
+    """Raised when an artifact fails a structural or provenance check."""
     pass
 
 
 def require(condition: bool, message: str) -> None:
+    """Raise a conversion verification error if an invariant fails."""
     if not condition:
         raise VerificationError(message)
 
 
 def read_json(path: Path):
+    """Load a required JSON artifact."""
     if not path.is_file():
         raise VerificationError(f"File mancante: {path}")
     with path.open("r", encoding="utf-8") as handle:
@@ -51,10 +47,12 @@ def read_json(path: Path):
 
 
 def slug(name: str) -> str:
+    """Convert the known snapshot names to their artifact path form."""
     return name.replace(" ", "_")
 
 
 def read_edge_file(path: Path, *, valid_ids: set[str], drop_loops: bool) -> set[tuple[str, str]]:
+    """Read directed edges, allowing deduplication only for raw input lists."""
     if not path.is_file():
         raise VerificationError(f"Edge list mancante: {path}")
     edges: set[tuple[str, str]] = set()
@@ -78,6 +76,7 @@ def read_edge_file(path: Path, *, valid_ids: set[str], drop_loops: bool) -> set[
 
 
 def check_map(path: Path, expected_ids: set[str], previous_map: dict[str, int]) -> dict[str, int]:
+    """Check exact node coverage and stable append-only indices."""
     mapping = read_json(path)
     require(isinstance(mapping, dict), f"{path}: JSON non e' un dizionario")
     require(set(mapping) == expected_ids,
@@ -96,6 +95,7 @@ def check_map(path: Path, expected_ids: set[str], previous_map: dict[str, int]) 
 
 def check_graph(path: Path, mapping: dict[str, int], expected_edges: set[tuple[str, str]],
                 test_nodes: set[str]) -> None:
+    """Verify node attributes and exact directed edge membership."""
     graph = read_json(path)
     require(isinstance(graph, dict), f"{path}: formato JSON non valido")
     require(graph.get("directed") is True, f"{path}: il grafo deve essere orientato")
@@ -137,6 +137,7 @@ def check_graph(path: Path, mapping: dict[str, int], expected_edges: set[tuple[s
 
 
 def check_class_map(path: Path, expected_ids: set[str]) -> None:
+    """Verify all-zero compatibility labels; these are not targets."""
     class_map = read_json(path)
     require(isinstance(class_map, dict) and set(class_map) == expected_ids,
             f"{path}: class_map non allineata ai nodi")
@@ -146,6 +147,7 @@ def check_class_map(path: Path, expected_ids: set[str]) -> None:
 
 def check_feature_matrix(path: Path, mapping: dict[str, int], *, dictionary_path: Path | None,
                          reference_matrix: np.ndarray | None = None) -> np.ndarray:
+    """Validate a feature matrix against a dictionary or reference matrix."""
     if not path.is_file():
         raise VerificationError(f"Matrice mancante: {path}")
     matrix = np.load(path, mmap_mode="r", allow_pickle=False)
@@ -180,6 +182,7 @@ def check_feature_matrix(path: Path, mapping: dict[str, int], *, dictionary_path
 
 
 def verify(args: argparse.Namespace) -> None:
+    """Check the selected snapshot and transition prefix against source data."""
     bundle = read_json(args.output_dir / "conversion_manifest.json")
     require(bundle.get("format") == "graphsage-temporal-v1",
             "conversion_manifest.json: formato sconosciuto")
@@ -191,7 +194,16 @@ def verify(args: argparse.Namespace) -> None:
 
     sources, combined_posts, additions = collect_snapshots(args.dataset_root, args.through)
     del combined_posts
-    emb_manifest = read_json(args.embeddings_dir / "manifest.json")
+    manifest_path = args.embeddings_dir / "manifest.json"
+    emb_manifest = read_json(manifest_path)
+    has_provenance = "embedding_manifest_sha256" in bundle
+    if has_provenance:
+        require(bundle["embedding_manifest_sha256"] == sha256(manifest_path),
+                "Embedding manifest changed since conversion")
+        require(bundle.get("encoder") == emb_manifest.get("encoder"),
+                "Encoder metadata differs from the embedding manifest")
+    else:
+        print("[LEGACY] No recorded conversion hashes; performing structural checks only.")
     require(emb_manifest.get("snapshots", [])[:len(sources)] == sources,
             "Manifest degli embedding differente dai CSV originali")
     print("[OK] Fingerprint e manifest degli embedding coerenti con i CSV")
@@ -226,6 +238,13 @@ def verify(args: argparse.Namespace) -> None:
             dictionary_path=args.embeddings_dir / f"user_features_{slug(name)}.pkl")
 
         snap_meta = bundle["snapshots"][i]
+        if has_provenance:
+            require(snap_meta.get("input_sha256") == {
+                "edges": sha256(args.dataset_root / name / "social_network.edg"),
+                "features": sha256(args.embeddings_dir / f"user_features_{slug(name)}.pkl"),
+            }, f"{name}: conversion input hash mismatch")
+            require(snap_meta.get("output_sha256") == bundle_hashes(prefix.parent, "graph"),
+                    f"{name}: snapshot bundle hash mismatch")
         require(snap_meta.get("name") == name and snap_meta.get("nodes") == len(ids) and
                 snap_meta.get("edges") == len(current_edges) and
                 snap_meta.get("new_users") == len(new_ids),
@@ -238,6 +257,10 @@ def verify(args: argparse.Namespace) -> None:
                     f"{name}: gli archi storici non sono tutti presenti nello snapshot")
             folder = (args.output_dir / "transitions" /
                       f"{slug(earlier_name)}__to__{slug(name)}")
+            if has_provenance:
+                require(bundle["transitions"][i - 1].get("output_sha256") ==
+                        bundle_hashes(folder, "inference", transition=True),
+                        f"{name}: transition bundle hash mismatch")
             inf_prefix = folder / "inference"
             inf_map = check_map(Path(str(inf_prefix) + "-id_map.json"), ids, earlier_map)
             require(inf_map == current_map,
@@ -298,6 +321,7 @@ def verify(args: argparse.Namespace) -> None:
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse the dataset, embedding and conversion artifact locations."""
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dataset-root", type=Path, default=ROOT / "dataset")

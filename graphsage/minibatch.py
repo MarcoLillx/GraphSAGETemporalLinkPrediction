@@ -43,6 +43,7 @@ CATEGORY_NAMES = ("old->new", "new->old", "new->new")
 
 
 def _category(u: int, v: int, is_new: np.ndarray) -> str:
+    """Classify an ordered pair by the arrival status of its endpoints."""
     a, b = bool(is_new[u]), bool(is_new[v])
     if not a and b:
         return "old->new"

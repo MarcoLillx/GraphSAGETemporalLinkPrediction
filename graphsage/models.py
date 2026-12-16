@@ -60,6 +60,7 @@ class GraphSAGEMeanEncoder(nn.Module):
         )
 
     def forward(self, x: Tensor, neighborhoods: MeanNeighborhoods) -> Tensor:
+        """Apply both message-passing layers to the same observed neighborhoods."""
         h1 = self.layer1(x, neighborhoods)
         return self.layer2(h1, neighborhoods)
 
@@ -90,10 +91,12 @@ class DirectedGraphSAGELinkPredictor(nn.Module):
         )
 
     def encode(self, x: Tensor, neighborhoods: MeanNeighborhoods) -> Tensor:
+        """Compute node embeddings once for the current graph context."""
         return self.encoder(x, neighborhoods)
 
     def score_logits(self, z: Tensor, pairs: Tensor,
                      *, target_popularity: Tensor | None = None) -> Tensor:
+        """Score directed pairs using the shared embeddings and optional historical prior."""
         return self.decoder(z, pairs, target_popularity=target_popularity)
 
     def forward(self, x: Tensor, neighborhoods: MeanNeighborhoods, pairs: Tensor,

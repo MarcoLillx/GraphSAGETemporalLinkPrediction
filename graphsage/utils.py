@@ -1,11 +1,9 @@
-"""Utility riproducibili per analisi delle reti generate da link prediction.
+"""Shared file-provenance, plotting and graph-statistics utilities.
 
-ADATTAMENTO PyTorch/NetworkX 3.x: il vecchio utils.py (TF1/NetworkX 1.11)
-e' conservato in graphsage_legacy/. Questo modulo NON usa label di test.
-
-Convenzioni: grafo originale diretto, proiezione semplice non orientata per
-clustering, modularity e cammini. Shortest path STIMATO via BFS campionata
-nella maggiore componente connessa della proiezione, mai scambiato per esatto.
+Directed graphs use a simple undirected projection for clustering, Louvain
+modularity and shortest paths. Path length is estimated using sampled BFS
+sources within the largest weak component, not over the disconnected graph.
+This module does not read held-out labels.
 """
 
 from __future__ import annotations
@@ -20,6 +18,7 @@ import numpy as np
 
 
 def sha256(path: str | Path) -> str:
+    """Return the SHA-256 digest of a file without loading it into memory."""
     digest = hashlib.sha256()
     with Path(path).open('rb') as f:
         for chunk in iter(lambda: f.read(1024 * 1024), b''):
@@ -28,6 +27,7 @@ def sha256(path: str | Path) -> str:
 
 
 def write_json(path: str | Path, document: dict) -> None:
+    """Write a JSON document with explicit UTF-8 encoding."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('w', encoding='utf-8') as f:
@@ -35,6 +35,7 @@ def write_json(path: str | Path, document: dict) -> None:
 
 
 def write_csv(path: str | Path, rows: list[dict], columns: list[str]) -> None:
+    """Write the selected columns using UTF-8 with a byte-order mark."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('w', encoding='utf-8-sig', newline='') as f:
@@ -45,12 +46,12 @@ def write_csv(path: str | Path, rows: list[dict], columns: list[str]) -> None:
 
 def directed_network_properties(n: int, edges: Iterable[tuple[int, int]], *,
                                 path_sources: int = 32, seed: int = 42) -> dict:
-    """Topologia di un grafo diretto, convenzioni esplicite e scalabili.
+    """Directed graph topology with explicit, scalable conventions.
 
-    Louvain/average clustering sulla proiezione non orientata, includendo tutti
-    i nodi (anche isolati). Cammini minimi: BFS da fonti uniformi nella LCC,
-    mediando la distanza verso *tutti* gli altri nodi della LCC; stima, non
-    media esatta sull'intero grafo disconnesso.
+    Compute Louvain and average clustering on the undirected projection,
+    including isolates. Estimate shortest paths using uniformly sampled BFS
+    sources in the largest connected component, averaging distances to all
+    other nodes in that component, not across the disconnected graph.
     """
     try:
         import networkx as nx
